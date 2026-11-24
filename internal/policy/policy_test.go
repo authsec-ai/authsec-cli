@@ -372,3 +372,54 @@ func TestExportOpenShell(t *testing.T) {
 		t.Errorf("default policy with a binary: %v", err)
 	}
 }
+
+// A policy that lets everything out but denies the agent's model host cuts
+// the agent off just the same; so does a default policy that denies one.
+func TestModelAPIWarnings(t *testing.T) {
+	doc := func(agent, mode, network string) string {
+		return "apiVersion: authsec.ai/v1\nkind: AgentPolicy\nagent:\n  id: \"" + agent + "\"\nmode: " + mode +
+			"\nnetwork:\n" + network + "commands:\n  default: allow\nmcp_servers:\n  default: allow\n"
+	}
+	warning := func(d string) string {
+		_, issues := Parse([]byte(d))
+		for _, i := range issues {
+			if !i.Warning {
+				t.Fatalf("unexpected error %v in\n%s", i, d)
+			}
+			if strings.Contains(i.Message, "model") {
+				return i.Message
+			}
+		}
+		return ""
+	}
+	cases := []struct {
+		name, agent, mode, network, want string
+	}{
+		// The policy that took Codex offline on 2026-11-20.
+		{"codex, chatgpt.com denied", "codex", "enforce",
+			"  default: allow\n  deny:\n    - {host: chatgpt.com, port: 443}\n    - {host: ab.chatgpt.com, port: 443}\n",
+			"part of the agent's model API is blocked (chatgpt.com): codex may lose"},
+		{"codex, both denied", "codex", "enforce",
+			"  default: allow\n  deny:\n    - {host: chatgpt.com}\n    - {host: api.openai.com}\n",
+			"model API (api.openai.com, chatgpt.com) is not allowed: codex will not work"},
+		{"wildcard deny", "claude-code", "enforce",
+			"  default: allow\n  deny:\n    - {host: \"*.anthropic.com\"}\n",
+			"model API (api.anthropic.com) is not allowed"},
+		{"other port denied only", "claude-code", "enforce",
+			"  default: allow\n  deny:\n    - {host: api.anthropic.com, port: 8443}\n", ""},
+		{"monitor only logs", "codex", "monitor",
+			"  default: allow\n  deny:\n    - {host: chatgpt.com}\n", ""},
+		{"nothing blocked", "codex", "enforce", "  default: allow\n", ""},
+		{"default policy", "*", "enforce",
+			"  default: allow\n  deny:\n    - {host: api.anthropic.com}\n",
+			"model APIs of agents without their own policy are blocked (api.anthropic.com)"},
+		{"unknown agent has no model host", "my-agent", "enforce",
+			"  default: allow\n  deny:\n    - {host: chatgpt.com}\n", ""},
+	}
+	for _, c := range cases {
+		got := warning(doc(c.agent, c.mode, c.network))
+		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+			t.Errorf("%s: warning %q, want %q", c.name, got, c.want)
+		}
+	}
+}
