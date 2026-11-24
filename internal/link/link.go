@@ -47,6 +47,12 @@ type Options struct {
 	LogPath    string        // the daemon's event log (access summaries)
 	Status     func(string)  // progress for people; may be nil
 	Every      time.Duration // heartbeat (default 60s)
+	// FirstSummary is when the first access summary after the one at start
+	// goes out (default 2 minutes): the one at start covers only what the log
+	// held before the daemon ran, often nothing on a new machine.
+	FirstSummary time.Duration
+	// SummaryEvery is the access summary interval after that (default 10 minutes).
+	SummaryEvery time.Duration
 }
 
 // Link is a running connection.
@@ -79,6 +85,12 @@ type Link struct {
 func New(cfg *Config, opt Options) *Link {
 	if opt.Every == 0 {
 		opt.Every = time.Minute
+	}
+	if opt.FirstSummary == 0 {
+		opt.FirstSummary = 2 * time.Minute
+	}
+	if opt.SummaryEvery == 0 {
+		opt.SummaryEvery = 10 * time.Minute
 	}
 	if opt.Status == nil {
 		opt.Status = func(string) {}
@@ -264,7 +276,9 @@ func (l *Link) Run(ctx context.Context, log func(events.Record)) {
 	defer pull.Stop()
 	lease := time.NewTicker(10 * time.Second)
 	defer lease.Stop()
-	summary := time.NewTicker(10 * time.Minute)
+	first := time.NewTimer(l.opt.FirstSummary)
+	defer first.Stop()
+	summary := time.NewTicker(l.opt.SummaryEvery)
 	defer summary.Stop()
 
 	l.sightAll(ctx)
@@ -290,6 +304,8 @@ func (l *Link) Run(ctx context.Context, log func(events.Record)) {
 			l.pullPolicies(ctx)
 		case <-lease.C:
 			l.runInstructions(ctx)
+		case <-first.C:
+			l.pushAccess(ctx)
 		case <-summary.C:
 			l.pushAccess(ctx)
 		}

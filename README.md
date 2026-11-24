@@ -59,8 +59,8 @@ with `--siem-token-env`.
 **Console:** `connect` saves the API URL, workspace and ingest token shown in
 the console under Add > Machine (`/etc/authsec/connect.json`, 0600; the token
 never goes on the command line). The daemon then registers the machine,
-reports its agents, sends decisions, detections and access summaries (every
-10 minutes, covering the last hour)
+reports its agents, sends decisions, detections and access summaries (at
+start, 2 minutes later, then every 10 minutes, each covering the last hour)
 to the console's logs (with the same tags), and applies the policies saved in
 the console (kept in `/var/lib/authsec/console-policies`; they win over a
 local policy for the same agent; one that fails `policy check` is not

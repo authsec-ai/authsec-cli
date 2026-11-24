@@ -271,3 +271,58 @@ func toStrings(v any) []string {
 	}
 	return out
 }
+
+// The console's Access tab is not left empty for ten minutes on a new
+// machine: what agents did after the daemon started is summarised within
+// FirstSummary.
+func TestAccessSummarySoon(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("HOME", home)
+	t.Setenv("AppData", home)
+	f := &fakePlane{actuation: "off", bearers: map[string]string{}}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	logPath := filepath.Join(home, "events.jsonl")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{URL: srv.URL, WorkspaceID: testWS, IngestToken: "aid_ingest"}
+	l := New(cfg, Options{Version: "test", ConsoleDir: filepath.Join(home, "console"), LogPath: logPath,
+		Every: time.Hour, FirstSummary: 300 * time.Millisecond, SummaryEvery: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go l.Run(ctx, func(events.Record) {})
+	go func() { // the daemon's side: take the link's commands
+		for {
+			select {
+			case c := <-l.Commands():
+				c.Reply <- Result{}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// The agent connects somewhere after the daemon started.
+	time.Sleep(100 * time.Millisecond)
+	rec, _ := json.Marshal(events.Record{Time: time.Now(), Type: events.Network, PID: 10,
+		Agent: &events.Agent{ID: "claude-code", Name: "Claude Code"},
+		Dst:   &events.Dst{IP: "160.79.104.10", Port: 443, Host: "api.anthropic.com"}})
+	if err := os.WriteFile(logPath, append(rec, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		for _, e := range f.events {
+			if e["type"] == "access" {
+				f.mu.Unlock()
+				return
+			}
+		}
+		f.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("no access summary within 5s of the agent's first activity")
+}
