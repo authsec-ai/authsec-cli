@@ -133,6 +133,18 @@ func TestControlPermissions(t *testing.T) {
 	if !r.OK || len(written) != 1 || written[0].Source != "claude-hook" || !strings.Contains(written[0].Note, "uid 1000") {
 		t.Errorf("report: %+v %+v", r, written)
 	}
+	// An OpenShell sandbox's denial keeps where the agent tried to go; a
+	// hook's report never carries a destination.
+	r = call(control.Request{Op: control.OpReport, Record: &events.Record{Type: events.Decision, Kind: "network", Action: "deny", Enforced: true,
+		Source: "openshell", Exe: "/usr/bin/curl", Dst: &events.Dst{Host: "example.com", Port: 443}, Agent: &events.Agent{ID: "codex"}}}, user)
+	if got := written[len(written)-1]; !r.OK || got.Source != "openshell" || got.Dst == nil || got.Dst.Host != "example.com" || got.Dst.Port != 443 || got.Exe != "/usr/bin/curl" {
+		t.Errorf("openshell report: %+v %+v", r, got)
+	}
+	r = call(control.Request{Op: control.OpReport, Record: &events.Record{Type: events.Decision, Kind: "network", Action: "deny",
+		Dst: &events.Dst{Host: "x", Port: 1}}}, user)
+	if got := written[len(written)-1]; !r.OK || got.Source != "claude-hook" || got.Dst != nil {
+		t.Errorf("hook report with a destination: %+v", got)
+	}
 	if r := call(control.Request{Op: control.OpStatus}, user); !r.OK {
 		t.Errorf("status: %+v", r)
 	}

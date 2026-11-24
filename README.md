@@ -44,6 +44,19 @@ Limits (details in [docs/notes/enforcement-formats.md](docs/notes/enforcement-fo
 - work handed to processes outside the agent's tree (`systemd-run --user`, `docker run`, an existing tmux) is not enforced, so generated policies ask before those commands;
 - IP rules cannot tell apart host names that share an address.
 
+**OpenShell sandbox:** `authsec-cli run --enforce --sandbox openshell --image
+IMAGE [--provider NAME] -- AGENT` runs the agent in an NVIDIA OpenShell
+sandbox built from its policy (checked with OpenShell 0.1.9 and its Docker
+driver). OpenShell lets out only what is listed, so the sandbox gets the
+policy's allow rules plus the agent's own model API; "allow everything except"
+rules and command rules have no OpenShell equivalent and are reported. The
+agent works on an uploaded copy of the project (files your `.gitignore`
+excludes, such as `.env`, stay out); when it exits, its copy is downloaded to
+`~/.local/state/authsec/sandboxes/<sandbox>` for you to compare, and
+OpenShell's denials go to the daemon (and the console), or to your own log.
+Credentials come from OpenShell providers, never the command line.
+`build/openshell/agents.Dockerfile` builds an image with Codex and Claude Code.
+
 **Detections** (daemon, and `authsec-cli detect`): `artex_present` (ARTEX, an
 autonomous AI pentest agent, by its binary, `ARTEX_*` variables, ports, files
 or containers; a renamed binary is still found), `offensive_tool` (an agent

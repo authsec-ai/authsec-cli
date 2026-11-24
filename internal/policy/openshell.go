@@ -63,23 +63,18 @@ var (
 	openshellBlockedPorts = map[int]bool{2379: true, 2380: true, 6443: true, 10250: true, 10255: true}
 )
 
-// AgentBinaries are where agent CLIs usually live inside an image. OpenShell
-// matches the REAL path of the connecting executable or a parent; an npm
-// install runs as node, so check with `readlink -f $(which claude)` in the
-// image and pass --binary.
-var AgentBinaries = map[string][]string{
-	"claude-code": {"/usr/local/bin/claude", "/usr/bin/claude"},
-	"codex":       {"/usr/local/bin/codex", "/usr/bin/codex"},
-	"gemini-cli":  {"/usr/local/bin/gemini", "/usr/bin/gemini"},
-	"opencode":    {"/usr/local/bin/opencode", "/usr/bin/opencode"},
-	"aider":       {"/usr/local/bin/aider", "/usr/bin/aider"},
-	"goose":       {"/usr/local/bin/goose", "/usr/bin/goose"},
-}
+// AnyProgram is the binary pattern that covers every program in a sandbox.
+// A sandbox started by `authsec-cli run --sandbox openshell` runs only the
+// agent, so its network rules cover all of it: an npm-installed agent
+// connects as node, and its real path differs between images, so a rule on
+// /usr/local/bin/codex would match nothing (seen with codex 0.172: the
+// program is /usr/lib/node_modules/@openai/codex/bin/codex.js).
+const AnyProgram = "/**"
 
 // OpenShellOptions configures an export.
 type OpenShellOptions struct {
 	Home     string   // expands {home}: the home directory INSIDE the sandbox image
-	Binaries []string // agent executables inside the image (real paths); default AgentBinaries
+	Binaries []string // programs the network rules cover (real paths or globs); default AnyProgram
 	Source   string   // the policy file, for the header
 }
 
@@ -102,16 +97,10 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 			notes = append(notes, n)
 		}
 	}
-	if p.Agent.ID == AnyAgent && len(opt.Binaries) == 0 {
-		return nil, fmt.Errorf("the default policy names no agent binary: pass --binary with the agent's executable inside the image")
-	}
 	bins := opt.Binaries
 	if len(bins) == 0 {
-		bins = AgentBinaries[p.Agent.ID]
-		if len(bins) == 0 {
-			return nil, fmt.Errorf("no known executable path for %s: pass --binary with its real path inside the image", p.Agent.ID)
-		}
-		note("network rules apply to %s; check the real path in the image (readlink -f) and pass --binary if it differs (an npm install runs as node)", strings.Join(bins, ", "))
+		bins = []string{AnyProgram}
+		note("network rules cover every program in the sandbox (%s); a sandbox that runs more than the agent should pass --binary with the agent's real path (an npm install connects as node)", AnyProgram)
 	}
 
 	if opt.Home != "" && (!filepath.IsAbs(opt.Home) || strings.Contains(opt.Home, "..")) {
@@ -267,6 +256,26 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 			cidrs[port] = appendUnique(cidrs[port], n.String())
 		}
 	}
+	// OpenShell lists what may go out; a policy whose network default is
+	// allow lets the agent reach its model API without listing it, so it is
+	// listed here, unless the policy denies it.
+	if p.Agent.ID != AnyAgent {
+		var added []string
+		for _, h := range ModelHosts[p.Agent.ID] {
+			if p.DecideNetwork(h, nil, 443).Action != Allow {
+				continue
+			}
+			if key := fmt.Sprintf("%s|443", h); !seen[key] {
+				seen[key] = true
+				eps = append(eps, osEndpoint{Host: h, Port: 443})
+				hostPorts[443] = true
+				added = append(added, h)
+			}
+		}
+		if len(added) > 0 {
+			note("added %s's model API (%s) on port 443: the policy lets the agent reach it, and OpenShell reaches only what is listed", p.Agent.ID, strings.Join(added, ", "))
+		}
+	}
 	for _, port := range cidrPorts {
 		if hostPorts[port] {
 			note("allow %s on port %d: not exported, because a host-less endpoint would overlap the host endpoints on that port; add these as host names", strings.Join(cidrs[port], ", "), port)
@@ -282,7 +291,7 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 		note("network deny rules (%s) are not exported: OpenShell allows only what is listed, so they hold unless an allow rule above covers them", strings.Join(ds, ", "))
 	}
 	if p.Network.Default == Allow {
-		note("network default is allow, but OpenShell denies everything not listed: only the allow rules are reachable in the sandbox")
+		note("network default is allow, but OpenShell denies everything not listed: only the allow rules and the agent's model API are reachable in the sandbox")
 	}
 	if len(eps) > 0 {
 		rule := osRule{Name: "authsec " + p.Agent.ID, Endpoints: eps}

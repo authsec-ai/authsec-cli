@@ -3,6 +3,7 @@ package policy
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -337,7 +338,7 @@ func TestExportOpenShell(t *testing.T) {
 		}
 	}
 	rule, ok := o.NetworkPolicies["authsec_claude_code"]
-	if !ok || len(rule.Binaries) == 0 || rule.Binaries[0].Path != "/usr/local/bin/claude" {
+	if !ok || len(rule.Binaries) != 1 || rule.Binaries[0].Path != AnyProgram {
 		t.Fatalf("network rule = %+v", o.NetworkPolicies)
 	}
 	var hosts []string
@@ -355,7 +356,7 @@ func TestExportOpenShell(t *testing.T) {
 		t.Errorf("endpoints = %s", got)
 	}
 	notes := strings.Join(exp.Notes, "\n")
-	for _, want := range []string{"which OpenShell never allows", "deny /home/sandbox/.ssh cannot be applied inside read_only /home/sandbox", "network deny rules (gist.github.com)", "no port in the policy; exported as port 443", "commands and mcp_servers have no OpenShell equivalent", "check the real path in the image"} {
+	for _, want := range []string{"which OpenShell never allows", "deny /home/sandbox/.ssh cannot be applied inside read_only /home/sandbox", "network deny rules (gist.github.com)", "no port in the policy; exported as port 443", "commands and mcp_servers have no OpenShell equivalent", "network rules cover every program in the sandbox"} {
 		if !strings.Contains(notes, want) {
 			t.Errorf("notes lack %q:\n%s", want, notes)
 		}
@@ -363,13 +364,56 @@ func TestExportOpenShell(t *testing.T) {
 	if !strings.Contains(string(exp.YAML), "# note: ") {
 		t.Error("notes not written into the file")
 	}
-	// The default policy needs a binary; an unknown agent too.
+	// The default policy exports too (every program); --binary narrows it.
 	d, _ := Parse(Render(DefaultPolicy("t", time.Now())))
-	if _, err := ExportOpenShell(d, OpenShellOptions{}); err == nil {
-		t.Error("default policy exported without a binary")
+	if _, err := ExportOpenShell(d, OpenShellOptions{}); err != nil {
+		t.Errorf("default policy: %v", err)
 	}
 	if _, err := ExportOpenShell(d, OpenShellOptions{Binaries: []string{"/usr/bin/python3"}}); err != nil {
 		t.Errorf("default policy with a binary: %v", err)
+	}
+	// A narrowed binary is what the rule names.
+	nb, err := ExportOpenShell(p, OpenShellOptions{Home: "/home/sandbox", Binaries: []string{"/usr/bin/node"}})
+	if err != nil || !strings.Contains(string(nb.YAML), "path: /usr/bin/node") || strings.Contains(string(nb.YAML), "path: /**") {
+		t.Errorf("--binary not used: %v\n%s", err, nb.YAML)
+	}
+}
+
+// A policy that allows everything but a few hosts (what the console's Block
+// writes) still reaches the agent's model API in a sandbox; a denied model
+// host stays out.
+func TestExportOpenShellModelAPI(t *testing.T) {
+	doc := func(network string) string {
+		return "apiVersion: authsec.ai/v1\nkind: AgentPolicy\nagent: {id: codex}\nmode: enforce\nnetwork:\n" + network +
+			"commands: {default: allow}\nmcp_servers: {default: allow}\n"
+	}
+	endpoints := func(d string) string {
+		p, issues := Parse([]byte(d))
+		if p == nil || hasErr(issues) {
+			t.Fatalf("%v", issues)
+		}
+		exp, err := ExportOpenShell(p, OpenShellOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var o osPolicy
+		if err := yaml.Unmarshal(exp.YAML, &o); err != nil {
+			t.Fatal(err)
+		}
+		var hs []string
+		for _, e := range o.NetworkPolicies["authsec_codex"].Endpoints {
+			hs = append(hs, fmt.Sprintf("%s:%d", e.Host, e.Port))
+		}
+		return strings.Join(hs, " ")
+	}
+	if got := endpoints(doc("  default: allow\n  deny: [{host: example.com}]\n")); got != "api.openai.com:443 chatgpt.com:443" {
+		t.Errorf("default allow: %q", got)
+	}
+	if got := endpoints(doc("  default: allow\n  deny: [{host: chatgpt.com}]\n")); got != "api.openai.com:443" {
+		t.Errorf("denied model host exported: %q", got)
+	}
+	if got := endpoints(doc("  default: deny\n  allow: [{host: github.com, port: 443}]\n")); got != "github.com:443" {
+		t.Errorf("default deny without the model API: %q", got)
 	}
 }
 

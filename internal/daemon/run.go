@@ -470,13 +470,20 @@ func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, write func(events.Re
 		if !reports.allow(peer.UID) {
 			return control.Fail("too many reports")
 		}
-		// Only what a hook decides is kept, clipped; who reported it is
-		// added, never taken from the record.
-		rec := events.Record{Time: time.Now(), Type: events.Decision, Source: "claude-hook",
+		// Only what a hook or a sandbox decides is kept, clipped; who
+		// reported it is added, never taken from the record.
+		rec := events.Record{Time: time.Now(), Type: events.Decision, Source: reportSource(r.Source),
 			Kind: clean(r.Kind, 20), Action: clean(r.Action, 20), Rule: clean(r.Rule, 200),
 			Path: clean(r.Path, 400), Note: clean(r.Note, 400), Enforced: r.Enforced}
 		if r.Agent != nil {
 			rec.Agent = &events.Agent{ID: clean(r.Agent.ID, 64), Name: clean(r.Agent.Name, 64), PID: r.Agent.PID}
+		}
+		if rec.Source == "openshell" {
+			// An OpenShell sandbox's denial names where the agent tried to go.
+			rec.Exe = clean(r.Exe, 400)
+			if r.Dst != nil && r.Dst.Port >= 0 && r.Dst.Port <= 65535 {
+				rec.Dst = &events.Dst{Host: clean(r.Dst.Host, 253), Port: r.Dst.Port}
+			}
 		}
 		if peer.Known {
 			rec.Note = strings.TrimSpace(rec.Note + fmt.Sprintf(" (reported by uid %d)", peer.UID))
@@ -604,4 +611,14 @@ func foreignNamespaces() string {
 	}
 	return "this process has its own " + strings.Join(differ, " and ") +
 		" namespace, so it cannot block the machine's agents: run the container with --network host --cgroupns host"
+}
+
+// reportSource is who decided a reported record: the Claude Code hook (the
+// default, and what older clients send) or an OpenShell sandbox started by
+// `run --sandbox openshell`. Anything else is the hook's.
+func reportSource(s string) string {
+	if s == "openshell" {
+		return "openshell"
+	}
+	return "claude-hook"
 }
