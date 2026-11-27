@@ -107,8 +107,9 @@ func TestControlPermissions(t *testing.T) {
 	m := NewMonitor(Deps{Get: func(int) (*proc.Process, bool) { return nil, false }}, func(events.Record) {}, nil)
 	var written []events.Record
 	write := func(r events.Record) { written = append(written, r) }
+	sandboxes := newSandboxRegistry()
 	call := func(req control.Request, peer control.Peer) control.Response {
-		return handleCall(ctlCall{req: req, peer: peer}, eng, m, newSandboxRegistry(), write, func() {})
+		return handleCall(ctlCall{req: req, peer: peer}, eng, m, sandboxes, write, func() {})
 	}
 	user := control.Peer{UID: 1000, PID: 4242, Known: true}
 	root := control.Peer{UID: 0, PID: 1, Known: true}
@@ -144,6 +145,15 @@ func TestControlPermissions(t *testing.T) {
 		Dst: &events.Dst{Host: "x", Port: 1}}}, user)
 	if got := written[len(written)-1]; !r.OK || got.Source != "claude-hook" || got.Dst != nil {
 		t.Errorf("hook report with a destination: %+v", got)
+	}
+	// A sandbox report through the control socket is logged once.
+	box := &control.Sandbox{Name: "authsec-codex-1", Runtime: "openshell", Agent: "codex", Mode: "enforce"}
+	before := len(written)
+	if r := call(control.Request{Op: control.OpSandbox, Sandbox: box}, user); !r.OK || len(written) != before+1 || written[before].Action != "sandbox" {
+		t.Errorf("sandbox report: %+v %+v", r, written[before:])
+	}
+	if r := call(control.Request{Op: control.OpSandbox}, user); r.OK {
+		t.Error("a sandbox call without a sandbox was accepted")
 	}
 	if r := call(control.Request{Op: control.OpStatus}, user); !r.OK {
 		t.Errorf("status: %+v", r)
