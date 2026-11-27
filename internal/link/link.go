@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec-cli/internal/access"
+	"github.com/authsec-ai/authsec-cli/internal/control"
 	"github.com/authsec-ai/authsec-cli/internal/events"
 	"github.com/authsec-ai/authsec-cli/internal/policy"
 	"github.com/authsec-ai/authsec-cli/internal/siem"
@@ -66,10 +67,11 @@ type Link struct {
 	cmds chan Command
 	recs chan events.Record
 
-	mu      sync.Mutex
-	agents  []events.Agent
-	runtime map[string]any
-	dropped int
+	mu        sync.Mutex
+	agents    []events.Agent
+	sandboxes []control.Sandbox
+	runtime   map[string]any
+	dropped   int
 
 	// Loop state (one goroutine).
 	source    string
@@ -130,6 +132,21 @@ func (l *Link) SetAgents(agents []events.Agent, rt map[string]any) {
 	l.mu.Lock()
 	l.agents, l.runtime = cp, rt
 	l.mu.Unlock()
+}
+
+// SetSandboxes is the agents running in sandboxes started by
+// `authsec-cli run`; each agent's sighting lists its sandboxes.
+func (l *Link) SetSandboxes(s []control.Sandbox) {
+	cp := append([]control.Sandbox(nil), s...)
+	l.mu.Lock()
+	l.sandboxes = cp
+	l.mu.Unlock()
+}
+
+func (l *Link) sandboxList() []control.Sandbox {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sandboxes
 }
 
 func (l *Link) snapshot() ([]events.Agent, map[string]any, int) {
@@ -325,11 +342,23 @@ func (l *Link) sightAll(ctx context.Context) {
 		users map[string]bool
 	}
 	byID := map[string]*group{}
+	// An agent's sandboxes; an agent that runs only in a sandbox is running
+	// too, even when the daemon does not see its processes.
+	boxes := map[string][]map[string]any{}
+	for _, s := range l.sandboxList() {
+		boxes[s.Agent] = append(boxes[s.Agent], map[string]any{"name": s.Name, "runtime": s.Runtime,
+			"image": s.Image, "mode": s.Mode, "started": s.Started.UTC().Format(time.RFC3339)})
+		if byID[s.Agent] == nil {
+			byID[s.Agent] = &group{name: s.Agent, users: map[string]bool{}}
+		}
+	}
 	for _, a := range agents {
 		g := byID[a.ID]
 		if g == nil {
 			g = &group{name: a.Name, users: map[string]bool{}}
 			byID[a.ID] = g
+		} else if a.Name != "" {
+			g.name = a.Name
 		}
 		g.pids = append(g.pids, a.PID)
 		if a.User != "" {
@@ -338,8 +367,12 @@ func (l *Link) sightAll(ctx context.Context) {
 	}
 	now := time.Now().UTC()
 	send := func(id, name, status string, pids []int, users []string) {
-		meta := map[string]any{"machine": map[string]any{"agent_id": id, "host": l.host, "machine_id": l.mid,
-			"pids": pids, "users": users, "instances": len(pids)}}
+		machine := map[string]any{"agent_id": id, "host": l.host, "machine_id": l.mid,
+			"pids": pids, "users": users, "instances": len(pids)}
+		if b := boxes[id]; len(b) > 0 && status == "running" {
+			machine["sandboxes"] = b
+		}
+		meta := map[string]any{"machine": machine}
 		err := l.client.Sight(ctx, l.bearer(), Sighting{WorkspaceID: l.cfg.WorkspaceID, Source: SourceKind,
 			DiscoverySourceID: l.source, Fingerprint: l.fingerprint(id), DisplayName: name + " on " + l.host,
 			Metadata: meta, DeploymentOrigin: "manual", ObservedAt: now, RuntimeStatus: status})

@@ -85,6 +85,25 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 	ctx, stop := context.WithCancel(context.Background())
 	relay := newDenialRelay(id, name, errOut)
 	var wg sync.WaitGroup
+
+	// The daemon, when it runs, shows the sandbox in the console.
+	box := control.Sandbox{Name: name, Runtime: "openshell", Agent: id, Image: o.image, Mode: string(p.Mode), Started: time.Now()}
+	reportSandbox(box)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t := time.NewTicker(control.SandboxRefresh)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				reportSandbox(box)
+			}
+		}
+	}()
+	defer func() { box.Ended = true; reportSandbox(box) }()
 	if logs := exec.CommandContext(ctx, osBin, "logs", name, "--tail", "--source", "sandbox", "--color", "never"); logs != nil {
 		if out, err := logs.StdoutPipe(); err == nil && logs.Start() == nil {
 			wg.Add(1)
@@ -144,6 +163,12 @@ func openshellCommands(name, image, policyFile, project, work string, providers,
 const maxSandboxName = 19
 
 // sandboxName is "authsec-<agent>-<pid in base 36>", the agent id cut to fit.
+// reportSandbox tells the daemon about a sandbox; without a daemon there is
+// no one to tell, and the agent runs all the same.
+func reportSandbox(s control.Sandbox) {
+	_, _ = control.Call(control.SocketPath(), control.Request{Op: control.OpSandbox, Sandbox: &s}, 3*time.Second)
+}
+
 func sandboxName(id string, pid int) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(id) {

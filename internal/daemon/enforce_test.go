@@ -108,7 +108,7 @@ func TestControlPermissions(t *testing.T) {
 	var written []events.Record
 	write := func(r events.Record) { written = append(written, r) }
 	call := func(req control.Request, peer control.Peer) control.Response {
-		return handleCall(ctlCall{req: req, peer: peer}, eng, m, write, func() {})
+		return handleCall(ctlCall{req: req, peer: peer}, eng, m, newSandboxRegistry(), write, func() {})
 	}
 	user := control.Peer{UID: 1000, PID: 4242, Known: true}
 	root := control.Peer{UID: 0, PID: 1, Known: true}

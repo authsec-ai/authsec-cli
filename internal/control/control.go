@@ -27,6 +27,27 @@ const (
 	OpRelease    = "release"
 	OpEnforcePID = "enforce_pid" // a process asks to be enforced (run --enforce)
 	OpReport     = "report"      // a decision made elsewhere (the Claude Code hook)
+	OpSandbox    = "sandbox"     // run --sandbox openshell: a sandbox started, is alive, or ended
+)
+
+// Sandbox is an agent running in a sandbox started by `authsec-cli run`. The
+// runner reports it when it starts, every SandboxRefresh while it runs, and
+// when it ends; the daemon forgets one it has not heard from in
+// SandboxExpiry.
+type Sandbox struct {
+	Name    string    `json:"name"`
+	Runtime string    `json:"runtime"` // openshell
+	Agent   string    `json:"agent"`
+	Image   string    `json:"image,omitempty"`
+	Mode    string    `json:"mode,omitempty"` // the policy's mode inside: enforce | monitor
+	Started time.Time `json:"started"`
+	Ended   bool      `json:"ended,omitempty"`
+}
+
+// How often a runner reports its sandbox, and when the daemon gives up on it.
+const (
+	SandboxRefresh = 30 * time.Second
+	SandboxExpiry  = 2 * time.Minute
 )
 
 // Request is one call.
@@ -35,6 +56,8 @@ type Request struct {
 	Agent  string         `json:"agent,omitempty"`
 	PID    int            `json:"pid,omitempty"`
 	Record *events.Record `json:"record,omitempty"`
+	// Sandbox is the sandbox an OpSandbox call reports.
+	Sandbox *Sandbox `json:"sandbox,omitempty"`
 }
 
 // Response is the answer.

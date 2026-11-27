@@ -60,6 +60,7 @@ type Options struct {
 type Uplink interface {
 	Tee(events.Record)
 	SetAgents(agents []events.Agent, runtime map[string]any)
+	SetSandboxes(sandboxes []control.Sandbox)
 	Commands() <-chan link.Command
 	Run(ctx context.Context, log func(events.Record))
 }
@@ -316,6 +317,12 @@ func Run(ctx context.Context, opt Options) error {
 
 	var linkCmds <-chan link.Command
 	shareAgents := func() {}
+	sandboxes := newSandboxRegistry()
+	shareSandboxes := func() {
+		if opt.Link != nil {
+			opt.Link.SetSandboxes(sandboxes.list())
+		}
+	}
 	if opt.Link != nil {
 		linkCmds = opt.Link.Commands()
 		shareAgents = func() {
@@ -386,7 +393,10 @@ func Run(ctx context.Context, opt Options) error {
 		case r := <-resolvedCh:
 			eng.DNS(r.host, r.ips, 10*time.Minute)
 		case c := <-calls:
-			resp := handleCall(c, eng, m, write, func() { reloadAll("reload") })
+			resp := handleCall(c, eng, m, sandboxes, write, func() { reloadAll("reload") })
+			if c.req.Op == control.OpSandbox && resp.OK {
+				shareSandboxes()
+			}
 			if c.req.Op == control.OpRelease && resp.OK {
 				for _, a := range m.Agents() {
 					if a.PID == c.req.PID || (c.req.Agent != "" && a.ID == c.req.Agent) {
@@ -409,6 +419,12 @@ func Run(ctx context.Context, opt Options) error {
 			}
 			eng.Tick()
 			shareAgents()
+			if ended := sandboxes.prune(time.Now()); len(ended) > 0 {
+				for _, r := range ended {
+					write(r)
+				}
+				shareSandboxes()
+			}
 			if havePolicies {
 				if st := stamp(); st != policyStamp {
 					reloadAll("files changed")
@@ -457,9 +473,21 @@ func linkCommand(c link.Command, eng *enforce.Engine, m *Monitor, released map[i
 }
 
 // handleCall runs one control request in the daemon's loop.
-func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, write func(events.Record), reload func()) control.Response {
+func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, sandboxes *sandboxRegistry, write func(events.Record), reload func()) control.Response {
 	req, peer := c.req, c.peer
 	switch req.Op {
+	case control.OpSandbox:
+		if req.Sandbox == nil {
+			return control.Fail("sandbox takes one sandbox")
+		}
+		rec, err := sandboxes.report(*req.Sandbox, peer, time.Now())
+		if err != nil {
+			return control.Fail("%v", err)
+		}
+		if rec != nil {
+			write(*rec)
+		}
+		return control.OK(nil)
 	case control.OpStatus:
 		return control.OK(map[string]any{"enforcement": eng.Status(), "agents": m.Agents()})
 	case control.OpReport:

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/authsec-ai/authsec-cli/internal/control"
 	"github.com/authsec-ai/authsec-cli/internal/events"
 )
 
@@ -325,4 +326,55 @@ func TestAccessSummarySoon(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("no access summary within 5s of the agent's first activity")
+}
+
+// Each agent's sighting lists its sandboxes; an agent that runs only in a
+// sandbox is reported running.
+func TestSightingsCarrySandboxes(t *testing.T) {
+	f := &fakePlane{actuation: "off", bearers: map[string]string{}}
+	srv := httptest.NewServer(f.handler(t))
+	defer srv.Close()
+	l := New(&Config{URL: srv.URL, WorkspaceID: testWS, IngestToken: "aid_ingest"}, Options{Version: "test", ConsoleDir: t.TempDir()})
+	l.source = "src-1"
+	l.SetAgents([]events.Agent{{ID: "claude-code", Name: "Claude Code", PID: 10}}, nil)
+	l.SetSandboxes([]control.Sandbox{{Name: "authsec-codex-4vj4", Runtime: "openshell", Agent: "codex", Image: "img", Mode: "enforce", Started: time.Unix(1795506000, 0)}})
+	l.sightAll(context.Background())
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	by := map[string]map[string]any{}
+	for _, s := range f.sightings {
+		m, _ := s.Metadata["machine"].(map[string]any)
+		by[m["agent_id"].(string)] = m
+		if m["agent_id"] == "codex" && s.RuntimeStatus != "running" {
+			t.Errorf("sandbox-only agent reported %s", s.RuntimeStatus)
+		}
+	}
+	boxes, _ := by["codex"]["sandboxes"].([]any)
+	if len(boxes) != 1 {
+		t.Fatalf("codex sandboxes: %+v", by["codex"])
+	}
+	b := boxes[0].(map[string]any)
+	if b["name"] != "authsec-codex-4vj4" || b["runtime"] != "openshell" || b["image"] != "img" || b["mode"] != "enforce" || b["started"] != "2026-11-24T07:40:00Z" {
+		t.Errorf("sandbox: %+v", b)
+	}
+	if _, ok := by["claude-code"]["sandboxes"]; ok {
+		t.Errorf("claude-code has no sandbox: %+v", by["claude-code"])
+	}
+
+	// When the sandbox ends, the sandbox-only agent is reported stopped.
+	f.sightings = nil
+	f.mu.Unlock()
+	l.SetSandboxes(nil)
+	l.sightAll(context.Background())
+	f.mu.Lock()
+	stopped := false
+	for _, s := range f.sightings {
+		if m, _ := s.Metadata["machine"].(map[string]any); m["agent_id"] == "codex" && s.RuntimeStatus == "stopped" {
+			stopped = true
+		}
+	}
+	if !stopped {
+		t.Errorf("codex not reported stopped: %+v", f.sightings)
+	}
 }
