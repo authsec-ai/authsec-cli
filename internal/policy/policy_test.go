@@ -467,3 +467,43 @@ func TestModelAPIWarnings(t *testing.T) {
 		}
 	}
 }
+
+// A running sandbox takes new network rules; what OpenShell sets at startup
+// stays as the sandbox started, and a change there is reported.
+func TestOpenShellLive(t *testing.T) {
+	head := "apiVersion: authsec.ai/v1\nkind: AgentPolicy\nagent: {id: codex}\nmode: enforce\n"
+	export := func(rest string) *OpenShellExport {
+		p, issues := Parse([]byte(head + rest + "commands: {default: allow}\nmcp_servers: {default: allow}\n"))
+		if p == nil || hasErr(issues) {
+			t.Fatalf("%v", issues)
+		}
+		e, err := ExportOpenShell(p, OpenShellOptions{Home: "/sandbox"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	first := export("network: {default: deny, allow: [{host: chatgpt.com, port: 443}]}\nfilesystem: {read_write: [\"{project}\"]}\n")
+	next := export("network: {default: deny, allow: [{host: chatgpt.com, port: 443}, {host: github.com, port: 443}]}\nfilesystem: {read_write: [\"{project}\", /var/cache]}\n")
+	doc, changed, err := OpenShellLive(first, next)
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	var o osPolicy
+	dec := yaml.NewDecoder(bytes.NewReader(doc))
+	dec.KnownFields(true)
+	if err := dec.Decode(&o); err != nil {
+		t.Fatalf("live policy does not fit the schema: %v\n%s", err, doc)
+	}
+	if !strings.Contains(string(doc), "host: github.com") {
+		t.Errorf("new network rule missing:\n%s", doc)
+	}
+	for _, p := range o.FilesystemPolicy.ReadWrite {
+		if p == "/var/cache" {
+			t.Errorf("a startup-only change went into the live policy:\n%s", doc)
+		}
+	}
+	if _, changed, _ := OpenShellLive(first, export("network: {default: deny, allow: [{host: github.com, port: 443}]}\nfilesystem: {read_write: [\"{project}\"]}\n")); changed {
+		t.Error("a network-only change reported as a startup change")
+	}
+}

@@ -54,6 +54,11 @@ agent works on an uploaded copy of the project (files your `.gitignore`
 excludes, such as `.env`, stay out); when it exits, its copy is downloaded to
 `~/.local/state/authsec/sandboxes/<sandbox>` for you to compare, and
 OpenShell's denials go to the daemon (and the console), or to your own log.
+The run uses the console's policy for the agent when the machine is
+connected (as the daemon does; `--dir` names a folder instead), and follows
+it: a changed policy replaces the running sandbox's network rules within
+about 40 seconds of being saved in the console; file rules apply when the
+agent is started again.
 Credentials come from OpenShell providers, never the command line.
 `build/openshell/agents.Dockerfile` builds an image with Codex and Claude Code.
 

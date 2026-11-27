@@ -8,6 +8,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -104,6 +105,19 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 		}
 	}()
 	defer func() { box.Ended = true; reportSandbox(box) }()
+
+	// Policy changes (the console's, or the policy folder's) reach the
+	// running sandbox: its network rules are replaced live.
+	follower := &policyFollower{osBin: osBin, name: name, id: id, first: exp, opt: policy.OpenShellOptions{Source: filepath.Join(o.dir, id+".yaml"), Binaries: o.binaries},
+		reload: o.reload, log: relay.log}
+	follower.applied, _, _ = policy.OpenShellLive(exp, exp)
+	if o.reload != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			follower.follow(ctx, policyPoll)
+		}()
+	}
 	if logs := exec.CommandContext(ctx, osBin, "logs", name, "--tail", "--source", "sandbox", "--color", "never"); logs != nil {
 		if out, err := logs.StdoutPipe(); err == nil && logs.Start() == nil {
 			wg.Add(1)
@@ -119,6 +133,13 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 	time.Sleep(time.Second) // the last log lines
 	stop()
 	wg.Wait()
+	if n, failed := follower.counts(); n+failed > 0 {
+		fmt.Fprintf(errOut, "authsec: the sandbox's network rules were updated %d time(s) while the agent ran", n)
+		if failed > 0 {
+			fmt.Fprintf(errOut, "; %d update(s) failed", failed)
+		}
+		fmt.Fprintf(errOut, " (details in the AuthSec log)\n")
+	}
 	if n := relay.count(); n > 0 {
 		fmt.Fprintf(errOut, "authsec: OpenShell denied %d connection(s); they are in the AuthSec log (%s)\n", n, relay.where())
 	}
@@ -286,6 +307,17 @@ func (r *denialRelay) record(rec events.Record) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.n++
+	r.send(rec)
+}
+
+// log sends a record that is not a denial (a policy update).
+func (r *denialRelay) log(rec events.Record) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.send(rec)
+}
+
+func (r *denialRelay) send(rec events.Record) {
 	if r.toDaemon {
 		if err := r.report(rec); err == nil {
 			return
@@ -315,4 +347,130 @@ func (r *denialRelay) where() string {
 		return "via the daemon, and the console when connected"
 	}
 	return events.DefaultPath()
+}
+
+// policyPoll is how often a running sandbox's policy is read again. The
+// machine pulls the console's policies every 30 seconds, so a change saved in
+// the console reaches the sandbox within about 40.
+const policyPoll = 10 * time.Second
+
+// policyFollower replaces a running sandbox's network rules when the agent's
+// policy changes. What OpenShell sets at startup (files) stays as it was.
+type policyFollower struct {
+	osBin, name, id string
+	first           *policy.OpenShellExport
+	opt             policy.OpenShellOptions
+	reload          func() (*policy.Policy, error)
+	log             func(events.Record)
+	set             func(policyFile string) ([]byte, error) // openshell policy set; tests replace it
+
+	mu                         sync.Mutex
+	applied                    []byte // the live policy the sandbox has
+	updates, failed            int
+	startupNoted, reloadFailed bool
+}
+
+func (f *policyFollower) follow(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			f.check(ctx)
+		}
+	}
+}
+
+// check reads the policy again and, when the sandbox's network rules would
+// change, applies the new ones.
+func (f *policyFollower) check(ctx context.Context) {
+	p, err := f.reload()
+	if err != nil || p == nil {
+		if !f.reloadFailed {
+			f.reloadFailed = true
+			f.record(fmt.Sprintf("the policy of sandbox %s could not be read again (%v); the sandbox keeps the rules it has", f.name, orNone(err)))
+		}
+		return
+	}
+	f.reloadFailed = false
+	enforced := *p
+	enforced.Mode = policy.Enforce
+	next, err := policy.ExportOpenShell(&enforced, f.opt)
+	if err != nil {
+		return
+	}
+	doc, startupChanged, err := policy.OpenShellLive(f.first, next)
+	if err != nil {
+		return
+	}
+	f.mu.Lock()
+	same := bytes.Equal(doc, f.applied)
+	f.mu.Unlock()
+	if same {
+		return
+	}
+	out, err := f.apply(ctx, doc)
+	f.mu.Lock()
+	f.applied = doc // a failed update is logged once, not retried every poll
+	if err != nil {
+		f.failed++
+	} else {
+		f.updates++
+	}
+	noteStartup := startupChanged && !f.startupNoted
+	if noteStartup {
+		f.startupNoted = true
+	}
+	f.mu.Unlock()
+	if err != nil {
+		f.record(fmt.Sprintf("the changed policy could not be applied to sandbox %s: %v %s", f.name, err, clipText(strings.TrimSpace(string(out)), 300)))
+		return
+	}
+	note := fmt.Sprintf("the network rules of sandbox %s were updated from the changed policy", f.name)
+	if noteStartup {
+		note += "; its file rules changed too, and apply when the agent is started again"
+	}
+	f.record(note)
+}
+
+func (f *policyFollower) apply(ctx context.Context, doc []byte) ([]byte, error) {
+	tmp, err := os.CreateTemp("", "authsec-openshell-*.yaml")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(doc); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	tmp.Close()
+	if f.set != nil {
+		return f.set(tmp.Name())
+	}
+	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	return exec.CommandContext(cctx, f.osBin, "policy", "set", f.name, "--policy", tmp.Name(), "--wait", "--timeout", "60").CombinedOutput()
+}
+
+func (f *policyFollower) record(note string) {
+	if f.log == nil {
+		return
+	}
+	f.log(events.Record{Time: time.Now(), Type: events.Decision, Kind: "agent", Action: "sandbox_policy", Source: "openshell",
+		Enforced: true, Agent: &events.Agent{ID: f.id, Name: f.id}, Note: note})
+}
+
+func (f *policyFollower) counts() (updates, failed int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.updates, f.failed
+}
+
+func orNone(err error) string {
+	if err == nil {
+		return "no policy for the agent"
+	}
+	return err.Error()
 }

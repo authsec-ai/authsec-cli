@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/authsec-ai/authsec-cli/internal/events"
+	"github.com/authsec-ai/authsec-cli/internal/policy"
 )
 
 // Lines as `openshell logs` (v0.1.9) prints them.
@@ -71,5 +75,99 @@ func TestOpenShellCommands(t *testing.T) {
 		if got != c.want || len(got) > maxSandboxName {
 			t.Errorf("sandboxName(%q, %d) = %q (%d), want %q", c.id, c.pid, got, len(got), c.want)
 		}
+	}
+}
+
+// A run applies the console's policy over the policy folder's, as the daemon
+// does; a named folder alone when no console folder is given.
+func TestRunPolicies(t *testing.T) {
+	write := func(dir, file, host string) {
+		_ = os.MkdirAll(dir, 0o755)
+		doc := "apiVersion: authsec.ai/v1\nkind: AgentPolicy\nagent: {id: codex}\nmode: enforce\nnetwork: {default: deny, allow: [{host: " + host + ", port: 443}]}\ncommands: {default: allow}\nmcp_servers: {default: allow}\n"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local, console := filepath.Join(t.TempDir(), "policies"), filepath.Join(t.TempDir(), "console-policies")
+	write(local, "codex.yaml", "local.example.com")
+	write(console, "codex.yaml", "console.example.com")
+	allowed := func(set policy.Set) string {
+		p, err := set.For("codex")
+		if err != nil || p == nil {
+			t.Fatalf("%v", err)
+		}
+		return p.Network.Allow[0].Host
+	}
+	set, from, err := runPolicies(local, console)
+	if err != nil || allowed(set) != "console.example.com" || len(from) != 2 {
+		t.Errorf("console first: %v %v", from, err)
+	}
+	set, from, _ = runPolicies(local, "")
+	if allowed(set) != "local.example.com" || len(from) != 1 {
+		t.Errorf("named folder: %v", from)
+	}
+	set, _, err = runPolicies(filepath.Join(t.TempDir(), "none"), console)
+	if err != nil || allowed(set) != "console.example.com" {
+		t.Errorf("console only: %v", err)
+	}
+}
+
+// A running sandbox follows its policy: a network change is applied once,
+// a startup-only change is noted, a failure is logged once.
+func TestPolicyFollower(t *testing.T) {
+	head := "apiVersion: authsec.ai/v1\nkind: AgentPolicy\nagent: {id: codex}\nmode: enforce\n"
+	doc := head + "network: {default: deny, allow: [{host: chatgpt.com, port: 443}]}\ncommands: {default: allow}\nmcp_servers: {default: allow}\n"
+	parse := func(d string) *policy.Policy {
+		p, issues := policy.Parse([]byte(d))
+		if p == nil {
+			t.Fatalf("%v", issues)
+		}
+		return p
+	}
+	first, err := policy.ExportOpenShell(parse(doc), policy.OpenShellOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := doc
+	var applied []string
+	var logged []string
+	var setErr error
+	f := &policyFollower{name: "authsec-codex-1", id: "codex", first: first,
+		reload: func() (*policy.Policy, error) { return parse(current), nil },
+		log:    func(r events.Record) { logged = append(logged, r.Note) },
+		set: func(file string) ([]byte, error) {
+			b, _ := os.ReadFile(file)
+			applied = append(applied, string(b))
+			return []byte("rejected"), setErr
+		}}
+	f.applied, _, _ = policy.OpenShellLive(first, first)
+
+	f.check(context.Background())
+	if len(applied) != 0 {
+		t.Fatalf("unchanged policy applied: %v", applied)
+	}
+	current = strings.Replace(doc, "{host: chatgpt.com, port: 443}", "{host: chatgpt.com, port: 443}, {host: github.com, port: 443}", 1)
+	f.check(context.Background())
+	f.check(context.Background())
+	if len(applied) != 1 || !strings.Contains(applied[0], "host: github.com") {
+		t.Fatalf("network change: %v", applied)
+	}
+	if n, failed := f.counts(); n != 1 || failed != 0 || !strings.Contains(logged[len(logged)-1], "were updated") {
+		t.Errorf("counts %d/%d, log %v", n, failed, logged)
+	}
+	// A file rule change with a network change: the network part applies, the file part waits.
+	current = strings.Replace(current, "commands:", "filesystem: {read_write: [/var/cache]}\ncommands:", 1)
+	current = strings.Replace(current, ", {host: github.com, port: 443}", "", 1)
+	f.check(context.Background())
+	if len(applied) != 2 || strings.Contains(applied[1], "/var/cache") || !strings.Contains(logged[len(logged)-1], "file rules changed too") {
+		t.Errorf("startup change: %v %v", applied, logged)
+	}
+	// A rejected update is logged once.
+	setErr = errors.New("exit status 1")
+	current = strings.Replace(current, "chatgpt.com, port: 443}", "chatgpt.com, port: 443}, {host: x.example.com, port: 443}", 1)
+	f.check(context.Background())
+	f.check(context.Background())
+	if _, failed := f.counts(); failed != 1 || len(applied) != 3 || !strings.Contains(logged[len(logged)-1], "could not be applied") {
+		t.Errorf("failure: failed=%d applied=%d log=%v", failed, len(applied), logged)
 	}
 }

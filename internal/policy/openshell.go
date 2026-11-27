@@ -82,6 +82,27 @@ type OpenShellOptions struct {
 type OpenShellExport struct {
 	YAML  []byte
 	Notes []string
+	doc   osPolicy
+}
+
+// OpenShellLive is next's policy for a running sandbox that started with
+// first. OpenShell changes network rules in a running sandbox but refuses
+// changes to what it sets at startup (filesystem_policy, landlock), so those
+// are first's; startupChanged says next would have set them differently,
+// which applies only to a sandbox started again.
+func OpenShellLive(first, next *OpenShellExport) (doc []byte, startupChanged bool, err error) {
+	live := next.doc
+	live.FilesystemPolicy, live.Landlock = first.doc.FilesystemPolicy, first.doc.Landlock
+	a, _ := yaml.Marshal(first.doc.FilesystemPolicy)
+	b, _ := yaml.Marshal(next.doc.FilesystemPolicy)
+	startupChanged = !bytes.Equal(a, b) || first.doc.Landlock != next.doc.Landlock
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(live); err != nil {
+		return nil, false, err
+	}
+	return buf.Bytes(), startupChanged, nil
 }
 
 // ExportOpenShell translates a policy into an OpenShell sandbox policy for
@@ -333,7 +354,7 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 	if err := enc.Encode(out); err != nil {
 		return nil, err
 	}
-	return &OpenShellExport{YAML: b.Bytes(), Notes: notes}, nil
+	return &OpenShellExport{YAML: b.Bytes(), Notes: notes, doc: out}, nil
 }
 
 // reservedRange reports whether a range overlaps addresses OpenShell never

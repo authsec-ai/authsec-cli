@@ -399,6 +399,39 @@ type runOptions struct {
 	explicitProject                                bool
 	providers, binaries                            []string
 	keep, noDownload                               bool
+	// reload reads the agent's policy again (a sandbox follows changes).
+	reload func() (*policy.Policy, error)
+}
+
+// runConsoleDir is where the daemon keeps the console's policies: the
+// service's folder, else this user's daemon's.
+func runConsoleDir() string {
+	sys := consolePolicyDir("/var/lib/authsec/events.jsonl")
+	if _, err := os.Stat(sys); err == nil {
+		return sys
+	}
+	return consolePolicyDir(events.DefaultPath())
+}
+
+// runPolicies are the policies a run applies, as the daemon applies them:
+// the console's first (the first good policy of an agent wins), then the
+// policy folder. It returns the folders read; consoleDir "" reads none.
+func runPolicies(dir, consoleDir string) (policy.Set, []string, error) {
+	var files []*policy.File
+	var from []string
+	if consoleDir != "" {
+		if fs, err := policy.LoadDir(consoleDir); err == nil && len(fs) > 0 {
+			files, from = append(files, fs...), append(from, consoleDir)
+		}
+	}
+	fs, err := policy.LoadDir(dir)
+	switch {
+	case err == nil:
+		files, from = append(files, fs...), append(from, dir)
+	case len(files) == 0:
+		return policy.Set{}, nil, err
+	}
+	return policy.NewSet(files), from, nil
 }
 
 func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
@@ -426,14 +459,27 @@ func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
 			id = "unknown"
 		}
 	}
+	// As the daemon does: the console's policies first, unless a folder is
+	// named, then the policy folder.
+	consoleDir := ""
 	if o.dir == "" {
-		o.dir = enforcementDir()
+		o.dir, consoleDir = enforcementDir(), runConsoleDir()
 	}
-	files, err := policy.LoadDir(o.dir)
+	o.reload = func() (*policy.Policy, error) {
+		set, _, err := runPolicies(o.dir, consoleDir)
+		if err != nil {
+			return nil, err
+		}
+		return set.For(id)
+	}
+	set, from, err := runPolicies(o.dir, consoleDir)
 	if err != nil {
 		return usageErr("policy folder %s: %v (run 'authsec-cli policy generate')", o.dir, err)
 	}
-	p, err := policy.NewSet(files).For(id)
+	if len(from) > 1 {
+		fmt.Fprintf(errOut, "authsec: policies from the console (%s) and %s; the console's win\n", from[0], o.dir)
+	}
+	p, err := set.For(id)
 	if err != nil {
 		return &ExitError{Code: ExitSignal, Err: fmt.Errorf("%s: %v; fix it first (authsec-cli policy check)", id, err)}
 	}
