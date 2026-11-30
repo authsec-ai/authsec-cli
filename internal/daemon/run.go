@@ -60,6 +60,7 @@ type Options struct {
 type Uplink interface {
 	Tee(events.Record)
 	SetAgents(agents []events.Agent, runtime map[string]any)
+	SetSandboxes(sandboxes []control.Sandbox)
 	Commands() <-chan link.Command
 	Run(ctx context.Context, log func(events.Record))
 }
@@ -316,6 +317,17 @@ func Run(ctx context.Context, opt Options) error {
 
 	var linkCmds <-chan link.Command
 	shareAgents := func() {}
+	sandboxes := newSandboxRegistry()
+	var creds credentialer
+	if c, ok := opt.Link.(credentialer); ok && opt.Link != nil {
+		creds = c
+	}
+	desk := newCredentialDesk(creds, write)
+	shareSandboxes := func() {
+		if opt.Link != nil {
+			opt.Link.SetSandboxes(sandboxes.list())
+		}
+	}
 	if opt.Link != nil {
 		linkCmds = opt.Link.Commands()
 		shareAgents = func() {
@@ -386,7 +398,19 @@ func Run(ctx context.Context, opt Options) error {
 		case r := <-resolvedCh:
 			eng.DNS(r.host, r.ips, 10*time.Minute)
 		case c := <-calls:
-			resp := handleCall(c, eng, m, write, func() { reloadAll("reload") })
+			if isCredentialOp(c.req.Op) {
+				// These go to the control plane: never on the daemon's loop.
+				go func(c ctlCall) {
+					cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					defer cancel()
+					c.reply <- desk.handle(cctx, c.req, c.peer)
+				}(c)
+				continue
+			}
+			resp := handleCall(c, eng, m, sandboxes, write, func() { reloadAll("reload") })
+			if c.req.Op == control.OpSandbox && resp.OK {
+				shareSandboxes()
+			}
 			if c.req.Op == control.OpRelease && resp.OK {
 				for _, a := range m.Agents() {
 					if a.PID == c.req.PID || (c.req.Agent != "" && a.ID == c.req.Agent) {
@@ -409,6 +433,12 @@ func Run(ctx context.Context, opt Options) error {
 			}
 			eng.Tick()
 			shareAgents()
+			if ended := sandboxes.prune(time.Now()); len(ended) > 0 {
+				for _, r := range ended {
+					write(r)
+				}
+				shareSandboxes()
+			}
 			if havePolicies {
 				if st := stamp(); st != policyStamp {
 					reloadAll("files changed")
@@ -457,9 +487,21 @@ func linkCommand(c link.Command, eng *enforce.Engine, m *Monitor, released map[i
 }
 
 // handleCall runs one control request in the daemon's loop.
-func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, write func(events.Record), reload func()) control.Response {
+func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, sandboxes *sandboxRegistry, write func(events.Record), reload func()) control.Response {
 	req, peer := c.req, c.peer
 	switch req.Op {
+	case control.OpSandbox:
+		if req.Sandbox == nil {
+			return control.Fail("sandbox takes one sandbox")
+		}
+		rec, err := sandboxes.report(*req.Sandbox, peer, time.Now())
+		if err != nil {
+			return control.Fail("%v", err)
+		}
+		if rec != nil {
+			write(*rec)
+		}
+		return control.OK(nil)
 	case control.OpStatus:
 		return control.OK(map[string]any{"enforcement": eng.Status(), "agents": m.Agents()})
 	case control.OpReport:
@@ -470,13 +512,20 @@ func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, write func(events.Re
 		if !reports.allow(peer.UID) {
 			return control.Fail("too many reports")
 		}
-		// Only what a hook decides is kept, clipped; who reported it is
-		// added, never taken from the record.
-		rec := events.Record{Time: time.Now(), Type: events.Decision, Source: "claude-hook",
+		// Only what a hook or a sandbox decides is kept, clipped; who
+		// reported it is added, never taken from the record.
+		rec := events.Record{Time: time.Now(), Type: events.Decision, Source: reportSource(r.Source),
 			Kind: clean(r.Kind, 20), Action: clean(r.Action, 20), Rule: clean(r.Rule, 200),
 			Path: clean(r.Path, 400), Note: clean(r.Note, 400), Enforced: r.Enforced}
 		if r.Agent != nil {
 			rec.Agent = &events.Agent{ID: clean(r.Agent.ID, 64), Name: clean(r.Agent.Name, 64), PID: r.Agent.PID}
+		}
+		if rec.Source == "openshell" {
+			// An OpenShell sandbox's denial names where the agent tried to go.
+			rec.Exe = clean(r.Exe, 400)
+			if r.Dst != nil && r.Dst.Port >= 0 && r.Dst.Port <= 65535 {
+				rec.Dst = &events.Dst{Host: clean(r.Dst.Host, 253), Port: r.Dst.Port}
+			}
 		}
 		if peer.Known {
 			rec.Note = strings.TrimSpace(rec.Note + fmt.Sprintf(" (reported by uid %d)", peer.UID))
@@ -604,4 +653,14 @@ func foreignNamespaces() string {
 	}
 	return "this process has its own " + strings.Join(differ, " and ") +
 		" namespace, so it cannot block the machine's agents: run the container with --network host --cgroupns host"
+}
+
+// reportSource is who decided a reported record: the Claude Code hook (the
+// default, and what older clients send) or an OpenShell sandbox started by
+// `run --sandbox openshell`. Anything else is the hook's.
+func reportSource(s string) string {
+	if s == "openshell" {
+		return "openshell"
+	}
+	return "claude-hook"
 }

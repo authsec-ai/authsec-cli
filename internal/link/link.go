@@ -15,9 +15,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/authsec-ai/authsec-cli/internal/access"
+	"github.com/authsec-ai/authsec-cli/internal/control"
 	"github.com/authsec-ai/authsec-cli/internal/events"
 	"github.com/authsec-ai/authsec-cli/internal/policy"
 	"github.com/authsec-ai/authsec-cli/internal/siem"
@@ -47,6 +49,12 @@ type Options struct {
 	LogPath    string        // the daemon's event log (access summaries)
 	Status     func(string)  // progress for people; may be nil
 	Every      time.Duration // heartbeat (default 60s)
+	// FirstSummary is when the first access summary after the one at start
+	// goes out (default 2 minutes): the one at start covers only what the log
+	// held before the daemon ran, often nothing on a new machine.
+	FirstSummary time.Duration
+	// SummaryEvery is the access summary interval after that (default 10 minutes).
+	SummaryEvery time.Duration
 }
 
 // Link is a running connection.
@@ -60,10 +68,11 @@ type Link struct {
 	cmds chan Command
 	recs chan events.Record
 
-	mu      sync.Mutex
-	agents  []events.Agent
-	runtime map[string]any
-	dropped int
+	mu        sync.Mutex
+	agents    []events.Agent
+	sandboxes []control.Sandbox
+	runtime   map[string]any
+	dropped   int
 
 	// Loop state (one goroutine).
 	source    string
@@ -73,12 +82,27 @@ type Link struct {
 	reported  map[string]bool // agent ids reported running
 	etag      string
 	log       func(events.Record)
+
+	// act is the actuation state the loop last published, for callers on
+	// other goroutines (the daemon's credential requests).
+	act atomic.Pointer[actuationState]
+}
+
+type actuationState struct {
+	on    bool
+	token string
 }
 
 // New builds a link. It does nothing until Run.
 func New(cfg *Config, opt Options) *Link {
 	if opt.Every == 0 {
 		opt.Every = time.Minute
+	}
+	if opt.FirstSummary == 0 {
+		opt.FirstSummary = 2 * time.Minute
+	}
+	if opt.SummaryEvery == 0 {
+		opt.SummaryEvery = 10 * time.Minute
 	}
 	if opt.Status == nil {
 		opt.Status = func(string) {}
@@ -118,6 +142,21 @@ func (l *Link) SetAgents(agents []events.Agent, rt map[string]any) {
 	l.mu.Lock()
 	l.agents, l.runtime = cp, rt
 	l.mu.Unlock()
+}
+
+// SetSandboxes is the agents running in sandboxes started by
+// `authsec-cli run`; each agent's sighting lists its sandboxes.
+func (l *Link) SetSandboxes(s []control.Sandbox) {
+	cp := append([]control.Sandbox(nil), s...)
+	l.mu.Lock()
+	l.sandboxes = cp
+	l.mu.Unlock()
+}
+
+func (l *Link) sandboxList() []control.Sandbox {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sandboxes
 }
 
 func (l *Link) snapshot() ([]events.Agent, map[string]any, int) {
@@ -176,6 +215,7 @@ func (l *Link) makeActuation() error {
 // Register announces the machine once (connect uses it to check a
 // configuration).
 func (l *Link) Register(ctx context.Context) (*Registered, error) {
+	defer l.publishActuation()
 	_, rt, _ := l.snapshot()
 	r := Registration{WorkspaceID: l.cfg.WorkspaceID, Kind: SourceKind, InstanceID: "host:" + l.mid,
 		DisplayName: l.host, ClusterName: l.host, AgentVersion: l.opt.Version, Status: "healthy",
@@ -264,7 +304,9 @@ func (l *Link) Run(ctx context.Context, log func(events.Record)) {
 	defer pull.Stop()
 	lease := time.NewTicker(10 * time.Second)
 	defer lease.Stop()
-	summary := time.NewTicker(10 * time.Minute)
+	first := time.NewTimer(l.opt.FirstSummary)
+	defer first.Stop()
+	summary := time.NewTicker(l.opt.SummaryEvery)
 	defer summary.Stop()
 
 	l.sightAll(ctx)
@@ -290,6 +332,8 @@ func (l *Link) Run(ctx context.Context, log func(events.Record)) {
 			l.pullPolicies(ctx)
 		case <-lease.C:
 			l.runInstructions(ctx)
+		case <-first.C:
+			l.pushAccess(ctx)
 		case <-summary.C:
 			l.pushAccess(ctx)
 		}
@@ -309,11 +353,23 @@ func (l *Link) sightAll(ctx context.Context) {
 		users map[string]bool
 	}
 	byID := map[string]*group{}
+	// An agent's sandboxes; an agent that runs only in a sandbox is running
+	// too, even when the daemon does not see its processes.
+	boxes := map[string][]map[string]any{}
+	for _, s := range l.sandboxList() {
+		boxes[s.Agent] = append(boxes[s.Agent], map[string]any{"name": s.Name, "runtime": s.Runtime,
+			"image": s.Image, "mode": s.Mode, "started": s.Started.UTC().Format(time.RFC3339)})
+		if byID[s.Agent] == nil {
+			byID[s.Agent] = &group{name: s.Agent, users: map[string]bool{}}
+		}
+	}
 	for _, a := range agents {
 		g := byID[a.ID]
 		if g == nil {
 			g = &group{name: a.Name, users: map[string]bool{}}
 			byID[a.ID] = g
+		} else if a.Name != "" {
+			g.name = a.Name
 		}
 		g.pids = append(g.pids, a.PID)
 		if a.User != "" {
@@ -322,8 +378,12 @@ func (l *Link) sightAll(ctx context.Context) {
 	}
 	now := time.Now().UTC()
 	send := func(id, name, status string, pids []int, users []string) {
-		meta := map[string]any{"machine": map[string]any{"agent_id": id, "host": l.host, "machine_id": l.mid,
-			"pids": pids, "users": users, "instances": len(pids)}}
+		machine := map[string]any{"agent_id": id, "host": l.host, "machine_id": l.mid,
+			"pids": pids, "users": users, "instances": len(pids)}
+		if b := boxes[id]; len(b) > 0 && status == "running" {
+			machine["sandboxes"] = b
+		}
+		meta := map[string]any{"machine": machine}
 		err := l.client.Sight(ctx, l.bearer(), Sighting{WorkspaceID: l.cfg.WorkspaceID, Source: SourceKind,
 			DiscoverySourceID: l.source, Fingerprint: l.fingerprint(id), DisplayName: name + " on " + l.host,
 			Metadata: meta, DeploymentOrigin: "manual", ObservedAt: now, RuntimeStatus: status})
@@ -593,6 +653,7 @@ func (l *Link) runInstructions(ctx context.Context) {
 	if err != nil {
 		if StatusOf(err) == http.StatusUnauthorized {
 			l.actuation = "off"
+			l.publishActuation()
 		}
 		l.opt.Status("control plane instructions: " + err.Error())
 		return
@@ -627,4 +688,49 @@ func (l *Link) runInstructions(ctx context.Context) {
 			l.opt.Status("control plane report: " + err.Error())
 		}
 	}
+}
+
+/* ------------------------------ credentials ------------------------------ */
+
+// ErrNoMachineCredential: the machine has no actuation credential, which
+// credentials need: enforcement is not on for it in the console.
+var ErrNoMachineCredential = errors.New("credentials need enforcement turned on for this machine in the console")
+
+func (l *Link) publishActuation() {
+	l.act.Store(&actuationState{on: l.actuation == "on" && l.actToken != "", token: l.actToken})
+}
+
+func (l *Link) machineCredential() (string, error) {
+	if s := l.act.Load(); s != nil && s.on {
+		return s.token, nil
+	}
+	return "", ErrNoMachineCredential
+}
+
+// CredentialGrants lists an agent's grants on this machine; available is
+// false when the deployment does not issue AuthSec tokens.
+func (l *Link) CredentialGrants(ctx context.Context, agent string) ([]control.CredentialGrant, bool, error) {
+	tok, err := l.machineCredential()
+	if err != nil {
+		return nil, false, err
+	}
+	return l.client.CredentialGrants(ctx, tok, agent)
+}
+
+// MintCredential gets a token under a grant.
+func (l *Link) MintCredential(ctx context.Context, r control.CredentialRequest) (*control.Credential, error) {
+	tok, err := l.machineCredential()
+	if err != nil {
+		return nil, err
+	}
+	return l.client.MintCredential(ctx, tok, r)
+}
+
+// RevokeCredential revokes a token this machine was issued.
+func (l *Link) RevokeCredential(ctx context.Context, jti string) error {
+	tok, err := l.machineCredential()
+	if err != nil {
+		return err
+	}
+	return l.client.RevokeCredential(ctx, tok, jti)
 }

@@ -27,6 +27,62 @@ const (
 	OpRelease    = "release"
 	OpEnforcePID = "enforce_pid" // a process asks to be enforced (run --enforce)
 	OpReport     = "report"      // a decision made elsewhere (the Claude Code hook)
+	OpSandbox    = "sandbox"     // run --sandbox openshell: a sandbox started, is alive, or ended
+
+	// AuthSec credentials for an agent in a sandbox, issued under a grant
+	// made in the console. The daemon holds the machine's credential and
+	// answers only a caller running as the grant's machine account (or root).
+	OpCredentialGrants = "credential_grants" // the grants of Request.Agent this caller may use
+	OpCredentialMint   = "credential_mint"   // a token under Request.Credential.GrantID
+	OpCredentialRevoke = "credential_revoke" // revoke Request.Credential.JTI (one this caller was given)
+)
+
+// CredentialRequest is what OpCredentialMint and OpCredentialRevoke name.
+type CredentialRequest struct {
+	GrantID    string `json:"grant_id,omitempty"`
+	Agent      string `json:"agent,omitempty"`
+	Sandbox    string `json:"sandbox,omitempty"`
+	TTLSeconds int    `json:"ttl_seconds,omitempty"`
+	JTI        string `json:"jti,omitempty"`
+}
+
+// CredentialGrant is a grant an agent may use on this machine.
+type CredentialGrant struct {
+	ID            string   `json:"id"`
+	ResourceName  string   `json:"resource_name"`
+	ResourceURI   string   `json:"resource_uri"`
+	Scopes        []string `json:"scopes"`
+	MaxTTLSeconds int      `json:"max_ttl_seconds"`
+	LocalUser     string   `json:"local_user"`
+}
+
+// Credential is an issued token. It is handed to OpenShell, never logged.
+type Credential struct {
+	AccessToken string    `json:"access_token"`
+	JTI         string    `json:"jti"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	ResourceURI string    `json:"resource_uri"`
+	Scope       string    `json:"scope"`
+}
+
+// Sandbox is an agent running in a sandbox started by `authsec-cli run`. The
+// runner reports it when it starts, every SandboxRefresh while it runs, and
+// when it ends; the daemon forgets one it has not heard from in
+// SandboxExpiry.
+type Sandbox struct {
+	Name    string    `json:"name"`
+	Runtime string    `json:"runtime"` // openshell
+	Agent   string    `json:"agent"`
+	Image   string    `json:"image,omitempty"`
+	Mode    string    `json:"mode,omitempty"` // the policy's mode inside: enforce | monitor
+	Started time.Time `json:"started"`
+	Ended   bool      `json:"ended,omitempty"`
+}
+
+// How often a runner reports its sandbox, and when the daemon gives up on it.
+const (
+	SandboxRefresh = 30 * time.Second
+	SandboxExpiry  = 2 * time.Minute
 )
 
 // Request is one call.
@@ -35,6 +91,10 @@ type Request struct {
 	Agent  string         `json:"agent,omitempty"`
 	PID    int            `json:"pid,omitempty"`
 	Record *events.Record `json:"record,omitempty"`
+	// Sandbox is the sandbox an OpSandbox call reports.
+	Sandbox *Sandbox `json:"sandbox,omitempty"`
+	// Credential is what an OpCredentialMint or OpCredentialRevoke names.
+	Credential *CredentialRequest `json:"credential,omitempty"`
 }
 
 // Response is the answer.

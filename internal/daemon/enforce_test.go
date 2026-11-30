@@ -107,8 +107,9 @@ func TestControlPermissions(t *testing.T) {
 	m := NewMonitor(Deps{Get: func(int) (*proc.Process, bool) { return nil, false }}, func(events.Record) {}, nil)
 	var written []events.Record
 	write := func(r events.Record) { written = append(written, r) }
+	sandboxes := newSandboxRegistry()
 	call := func(req control.Request, peer control.Peer) control.Response {
-		return handleCall(ctlCall{req: req, peer: peer}, eng, m, write, func() {})
+		return handleCall(ctlCall{req: req, peer: peer}, eng, m, sandboxes, write, func() {})
 	}
 	user := control.Peer{UID: 1000, PID: 4242, Known: true}
 	root := control.Peer{UID: 0, PID: 1, Known: true}
@@ -132,6 +133,27 @@ func TestControlPermissions(t *testing.T) {
 	r := call(control.Request{Op: control.OpReport, Record: &events.Record{Type: events.Decision, Kind: "command", Action: "deny", Source: "forged"}}, user)
 	if !r.OK || len(written) != 1 || written[0].Source != "claude-hook" || !strings.Contains(written[0].Note, "uid 1000") {
 		t.Errorf("report: %+v %+v", r, written)
+	}
+	// An OpenShell sandbox's denial keeps where the agent tried to go; a
+	// hook's report never carries a destination.
+	r = call(control.Request{Op: control.OpReport, Record: &events.Record{Type: events.Decision, Kind: "network", Action: "deny", Enforced: true,
+		Source: "openshell", Exe: "/usr/bin/curl", Dst: &events.Dst{Host: "example.com", Port: 443}, Agent: &events.Agent{ID: "codex"}}}, user)
+	if got := written[len(written)-1]; !r.OK || got.Source != "openshell" || got.Dst == nil || got.Dst.Host != "example.com" || got.Dst.Port != 443 || got.Exe != "/usr/bin/curl" {
+		t.Errorf("openshell report: %+v %+v", r, got)
+	}
+	r = call(control.Request{Op: control.OpReport, Record: &events.Record{Type: events.Decision, Kind: "network", Action: "deny",
+		Dst: &events.Dst{Host: "x", Port: 1}}}, user)
+	if got := written[len(written)-1]; !r.OK || got.Source != "claude-hook" || got.Dst != nil {
+		t.Errorf("hook report with a destination: %+v", got)
+	}
+	// A sandbox report through the control socket is logged once.
+	box := &control.Sandbox{Name: "authsec-codex-1", Runtime: "openshell", Agent: "codex", Mode: "enforce"}
+	before := len(written)
+	if r := call(control.Request{Op: control.OpSandbox, Sandbox: box}, user); !r.OK || len(written) != before+1 || written[before].Action != "sandbox" {
+		t.Errorf("sandbox report: %+v %+v", r, written[before:])
+	}
+	if r := call(control.Request{Op: control.OpSandbox}, user); r.OK {
+		t.Error("a sandbox call without a sandbox was accepted")
 	}
 	if r := call(control.Request{Op: control.OpStatus}, user); !r.OK {
 		t.Errorf("status: %+v", r)

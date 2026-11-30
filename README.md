@@ -44,6 +44,33 @@ Limits (details in [docs/notes/enforcement-formats.md](docs/notes/enforcement-fo
 - work handed to processes outside the agent's tree (`systemd-run --user`, `docker run`, an existing tmux) is not enforced, so generated policies ask before those commands;
 - IP rules cannot tell apart host names that share an address.
 
+**OpenShell sandbox:** `authsec-cli run --enforce --sandbox openshell --image
+IMAGE [--provider NAME] -- AGENT` runs the agent in an NVIDIA OpenShell
+sandbox built from its policy (checked with OpenShell 0.1.9 and its Docker
+driver). OpenShell lets out only what is listed, so the sandbox gets the
+policy's allow rules plus the agent's own model API; "allow everything except"
+rules and command rules have no OpenShell equivalent and are reported. The
+agent works on an uploaded copy of the project (files your `.gitignore`
+excludes, such as `.env`, stay out); when it exits, its copy is downloaded to
+`~/.local/state/authsec/sandboxes/<sandbox>` for you to compare, and
+OpenShell's denials go to the daemon (and the console), or to your own log.
+The run uses the console's policy for the agent when the machine is
+connected (as the daemon does; `--dir` names a folder instead), and follows
+it: a changed policy replaces the running sandbox's network rules within
+about 40 seconds of being saved in the console; file rules apply when the
+agent is started again.
+Credentials come from OpenShell providers, never the command line.
+`build/openshell/agents.Dockerfile` builds an image with Codex and Claude Code.
+AuthSec credentials: when an admin grants the agent a resource server in the
+console (agent, machine account, resource, scopes, on behalf of a user), the
+run gets a short-lived AuthSec token from the daemon and gives it to
+OpenShell: the agent sees a placeholder in `$AUTHSEC_TOKEN`, and OpenShell
+adds the real token only to requests to that resource server. One token per
+run, for the grant's maximum lifetime (OpenShell 0.1.9 gives a changed
+credential only to new processes), revoked when the agent exits. The daemon
+answers only a caller running as the grant's machine account (or root), and
+needs enforcement turned on for the machine in the console.
+
 **Detections** (daemon, and `authsec-cli detect`): `artex_present` (ARTEX, an
 autonomous AI pentest agent, by its binary, `ARTEX_*` variables, ports, files
 or containers; a renamed binary is still found), `offensive_tool` (an agent
@@ -59,8 +86,8 @@ with `--siem-token-env`.
 **Console:** `connect` saves the API URL, workspace and ingest token shown in
 the console under Add > Machine (`/etc/authsec/connect.json`, 0600; the token
 never goes on the command line). The daemon then registers the machine,
-reports its agents, sends decisions, detections and access summaries (every
-10 minutes, covering the last hour)
+reports its agents, sends decisions, detections and access summaries (at
+start, 2 minutes later, then every 10 minutes, each covering the last hour)
 to the console's logs (with the same tags), and applies the policies saved in
 the console (kept in `/var/lib/authsec/console-policies`; they win over a
 local policy for the same agent; one that fails `policy check` is not

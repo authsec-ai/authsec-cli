@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/authsec-ai/authsec-cli/internal/control"
 	"github.com/authsec-ai/authsec-cli/internal/events"
 	"github.com/authsec-ai/authsec-cli/internal/link"
 	"github.com/authsec-ai/authsec-cli/internal/proc"
@@ -88,6 +89,10 @@ func (c *Collector) Tee(r events.Record) {
 }
 
 // SetAgents is the daemon's view of what runs.
+// SetSandboxes is not part of the collector contract: sandboxed agents are
+// reported as the agents they are.
+func (c *Collector) SetSandboxes([]control.Sandbox) {}
+
 func (c *Collector) SetAgents(agents []events.Agent, _ map[string]any) {
 	cp := append([]events.Agent(nil), agents...)
 	c.mu.Lock()

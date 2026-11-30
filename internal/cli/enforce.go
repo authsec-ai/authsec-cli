@@ -64,7 +64,7 @@ they change.`,
 }
 
 func callDaemon(req control.Request) (control.Response, error) {
-	resp, err := control.Call(control.SocketPath(), req, 10*time.Second)
+	resp, err := control.Call(controlSocket(), req, 10*time.Second)
 	if err != nil {
 		if strings.Contains(err.Error(), "not running") {
 			return resp, &ExitError{Code: ExitIO, Err: fmt.Errorf("%v\nstart it with: sudo authsec-cli daemon --policies %s", err, enforcementDir())}
@@ -321,7 +321,7 @@ func runClaudeHook(in io.Reader, out, errOut io.Writer, dir string) error {
 			rec.Path = d.What
 		}
 		// Best effort: the decision is made whether the daemon hears of it.
-		_, _ = control.Call(control.SocketPath(), control.Request{Op: control.OpReport, Record: rec}, 300*time.Millisecond)
+		_, _ = control.Call(controlSocket(), control.Request{Op: control.OpReport, Record: rec}, 300*time.Millisecond)
 	}
 	if b := enforce.HookOutput(d, p.Mode); b != nil {
 		_, _ = out.Write(append(b, '\n'))
@@ -343,6 +343,8 @@ func newRunCmd() *cobra.Command {
 		enforceFlag, dryRun, noDaemon, acceptUncovered bool
 		sandbox, agentID, isolate                      string
 		dir, project, image                            string
+		providers, binaries                            []string
+		keep, noDownload                               bool
 	)
 	cmd := &cobra.Command{
 		Use:   "run --enforce [flags] -- AGENT [ARGS...]",
@@ -353,19 +355,24 @@ func newRunCmd() *cobra.Command {
                        policy denies the network by default, the TCP ports; the
                        daemon, if running, also limits destinations by host
   --sandbox openshell  the agent runs in an NVIDIA OpenShell sandbox built from the
-                       policy (needs openshell and --image with the agent inside)
+                       policy (needs openshell and --image with the agent inside).
+                       The agent works on an uploaded copy of the project; when it
+                       exits, its copy is downloaded and OpenShell's denials are in
+                       the AuthSec log. Credentials come from OpenShell providers
+                       (--provider), never from the command line
   --sandbox auto       openshell when --image is given and openshell is installed,
                        else landlock`,
 		Example: `  authsec-cli run --enforce -- claude
   authsec-cli run --enforce --dry-run -- codex
-  authsec-cli run --enforce --sandbox openshell --image ghcr.io/acme/claude:latest -- claude`,
+  authsec-cli run --enforce --sandbox openshell --image authsec/openshell-agents --provider my-codex -- codex`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !enforceFlag {
 				return usageErr("run needs --enforce (to run an agent without a policy, run it directly)")
 			}
 			return runEnforced(cmd, args, runOptions{sandbox: sandbox, agentID: agentID, dir: dir, project: project, image: image,
-				dryRun: dryRun, noDaemon: noDaemon, acceptUncovered: acceptUncovered, isolate: isolate})
+				dryRun: dryRun, noDaemon: noDaemon, acceptUncovered: acceptUncovered, isolate: isolate,
+				providers: providers, binaries: binaries, keep: keep, noDownload: noDownload})
 		},
 	}
 	f := cmd.Flags()
@@ -375,6 +382,10 @@ func newRunCmd() *cobra.Command {
 	f.StringVar(&dir, "dir", "", "policy folder (default /etc/authsec/policies, else ./policies)")
 	f.StringVar(&project, "project", "", "project directory for {project} (default: the git project of the current directory, else it)")
 	f.StringVar(&image, "image", "", "with --sandbox openshell: an OCI image that contains the agent")
+	f.StringArrayVar(&providers, "provider", nil, "with --sandbox openshell: an OpenShell provider holding the agent's credentials (repeatable)")
+	f.StringArrayVar(&binaries, "binary", nil, "with --sandbox openshell: limit network rules to these programs in the image (default: every program in the sandbox)")
+	f.BoolVar(&keep, "keep", false, "with --sandbox openshell: keep the sandbox after the agent exits")
+	f.BoolVar(&noDownload, "no-download", false, "with --sandbox openshell: do not download the agent's copy of the project")
 	f.BoolVar(&dryRun, "dry-run", false, "print what would be applied and exit")
 	f.BoolVar(&noDaemon, "no-daemon", false, "run without the daemon: only TCP ports are limited (not host names, not UDP)")
 	f.BoolVar(&acceptUncovered, "accept-uncovered", false, "run even when a denied credential store stays readable inside an allowed path")
@@ -386,16 +397,58 @@ type runOptions struct {
 	sandbox, agentID, dir, project, image, isolate string
 	dryRun, noDaemon, acceptUncovered              bool
 	explicitProject                                bool
+	providers, binaries                            []string
+	keep, noDownload                               bool
+	// reload reads the agent's policy again (a sandbox follows changes).
+	reload func() (*policy.Policy, error)
+}
+
+// runConsoleDir is where the daemon keeps the console's policies: the
+// service's folder, else this user's daemon's.
+func runConsoleDir() string {
+	sys := consolePolicyDir("/var/lib/authsec/events.jsonl")
+	if _, err := os.Stat(sys); err == nil {
+		return sys
+	}
+	return consolePolicyDir(events.DefaultPath())
+}
+
+// runPolicies are the policies a run applies, as the daemon applies them:
+// the console's first (the first good policy of an agent wins), then the
+// policy folder. It returns the folders read; consoleDir "" reads none.
+func runPolicies(dir, consoleDir string) (policy.Set, []string, error) {
+	var files []*policy.File
+	var from []string
+	if consoleDir != "" {
+		if fs, err := policy.LoadDir(consoleDir); err == nil && len(fs) > 0 {
+			files, from = append(files, fs...), append(from, consoleDir)
+		}
+	}
+	fs, err := policy.LoadDir(dir)
+	switch {
+	case err == nil:
+		files, from = append(files, fs...), append(from, dir)
+	case len(files) == 0:
+		return policy.Set{}, nil, err
+	}
+	return policy.NewSet(files), from, nil
 }
 
 func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
 	errOut := cmd.ErrOrStderr()
+	// In an OpenShell sandbox the agent comes from the image: it need not be
+	// installed here.
+	inImage := o.sandbox == "openshell" || (o.sandbox == "auto" && o.image != "")
 	bin, err := exec.LookPath(args[0])
-	if err != nil {
+	switch {
+	case err == nil:
+		if abs, err := filepath.Abs(bin); err == nil {
+			bin = abs
+		}
+	case inImage:
+		bin = args[0]
+	default:
 		return usageErr("%s: %v", args[0], err)
-	}
-	if abs, err := filepath.Abs(bin); err == nil {
-		bin = abs
 	}
 	id := o.agentID
 	if id == "" {
@@ -406,14 +459,27 @@ func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
 			id = "unknown"
 		}
 	}
+	// As the daemon does: the console's policies first, unless a folder is
+	// named, then the policy folder.
+	consoleDir := ""
 	if o.dir == "" {
-		o.dir = enforcementDir()
+		o.dir, consoleDir = enforcementDir(), runConsoleDir()
 	}
-	files, err := policy.LoadDir(o.dir)
+	o.reload = func() (*policy.Policy, error) {
+		set, _, err := runPolicies(o.dir, consoleDir)
+		if err != nil {
+			return nil, err
+		}
+		return set.For(id)
+	}
+	set, from, err := runPolicies(o.dir, consoleDir)
 	if err != nil {
 		return usageErr("policy folder %s: %v (run 'authsec-cli policy generate')", o.dir, err)
 	}
-	p, err := policy.NewSet(files).For(id)
+	if len(from) > 1 {
+		fmt.Fprintf(errOut, "authsec: policies from the console (%s) and %s; the console's win\n", from[0], o.dir)
+	}
+	p, err := set.For(id)
 	if err != nil {
 		return &ExitError{Code: ExitSignal, Err: fmt.Errorf("%s: %v; fix it first (authsec-cli policy check)", id, err)}
 	}
@@ -475,7 +541,7 @@ func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
 	// Without the daemon, a default-deny network is limited by TCP port
 	// only: refuse unless asked.
 	daemonUp := false
-	if _, err := control.Call(control.SocketPath(), control.Request{Op: control.OpStatus}, 2*time.Second); err == nil {
+	if _, err := control.Call(controlSocket(), control.Request{Op: control.OpStatus}, 2*time.Second); err == nil {
 		daemonUp = true
 	}
 	if enforced.Network.Default == policy.Deny && !daemonUp && !o.noDaemon {
@@ -599,7 +665,7 @@ func confine(errOut io.Writer, job confineJob, inNamespace bool) error {
 		fmt.Fprintf(errOut, "authsec:   note: not isolated: reachable session sockets: %s\n", strings.Join(paths, ", "))
 	}
 	if job.Register {
-		if _, err := control.Call(control.SocketPath(), control.Request{Op: control.OpEnforcePID, PID: os.Getpid(), Agent: job.Agent}, 3*time.Second); err != nil {
+		if _, err := control.Call(controlSocket(), control.Request{Op: control.OpEnforcePID, PID: os.Getpid(), Agent: job.Agent}, 3*time.Second); err != nil {
 			return ioErr(fmt.Errorf("the daemon did not take the agent under host rules: %w", err))
 		}
 		fmt.Fprintf(errOut, "authsec:   destinations limited to the policy's hosts by the daemon\n")
@@ -618,58 +684,4 @@ func shortPaths(ps []string, home string) []string {
 		out = append(out, p)
 	}
 	return out
-}
-
-func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string, o runOptions) error {
-	errOut := cmd.ErrOrStderr()
-	if o.image == "" {
-		return usageErr("--sandbox openshell needs --image: an OCI image with %s installed", args[0])
-	}
-	osBin, err := exec.LookPath("openshell")
-	if err != nil && !o.dryRun {
-		return usageErr("openshell is not installed (https://github.com/NVIDIA/OpenShell); or use --sandbox landlock")
-	}
-	exp, err := policy.ExportOpenShell(p, policy.OpenShellOptions{Source: filepath.Join(o.dir, id+".yaml")})
-	if err != nil {
-		return usageErr("%v", err)
-	}
-	for _, n := range exp.Notes {
-		fmt.Fprintf(errOut, "authsec: note: %s\n", n)
-	}
-	tmp, err := os.CreateTemp("", "authsec-openshell-*.yaml")
-	if err != nil {
-		return ioErr(err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(exp.YAML); err != nil {
-		return ioErr(err)
-	}
-	tmp.Close()
-	name := fmt.Sprintf("authsec-%s-%d", strings.ReplaceAll(id, "_", "-"), os.Getpid())
-	create := []string{"sandbox", "create", "--name", name, "--from", o.image, "--policy", tmp.Name(), "--upload", o.project, "--detach"}
-	execArgs := append([]string{"sandbox", "exec", "-n", name, "--tty", "--"}, args...)
-	del := []string{"sandbox", "delete", name}
-	if o.dryRun {
-		fmt.Fprintf(cmd.OutOrStdout(), "openshell %s\nopenshell %s\nopenshell %s\n\n%s", strings.Join(create, " "), strings.Join(execArgs, " "), strings.Join(del, " "), exp.YAML)
-		return nil
-	}
-	run := func(a []string, interactive bool) error {
-		c := exec.Command(osBin, a...)
-		c.Stdout, c.Stderr = os.Stdout, os.Stderr
-		if interactive {
-			c.Stdin = os.Stdin
-		}
-		return c.Run()
-	}
-	fmt.Fprintf(errOut, "authsec: creating OpenShell sandbox %s from %s\n", name, o.image)
-	if err := run(create, false); err != nil {
-		return ioErr(fmt.Errorf("openshell sandbox create: %w", err))
-	}
-	defer func() { _ = run(del, false) }()
-	err = run(execArgs, true)
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return &ExitError{Code: ee.ExitCode(), Err: fmt.Errorf("%s exited with %d", args[0], ee.ExitCode())}
-	}
-	return err
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -232,17 +233,21 @@ func (p *Policy) validate(l *lines) []Issue {
 	}
 	checkDefault("mcp_servers.default", []any{"mcp_servers", "default"}, p.MCPServers.Default)
 
-	// Mistakes that would break the agent once enforced.
-	if p.Mode == Enforce && p.Network.Default == Deny && p.Agent.ID != AnyAgent && p.Agent.ID != "unknown" {
-		if model := ModelHosts[p.Agent.ID]; len(model) > 0 {
-			reached := false
-			for _, h := range model {
-				if d := p.DecideNetwork(h, nil, 443); d.Action == Allow {
-					reached = true
-				}
-			}
-			if !reached {
-				add(true, "network", []any{"network"}, "the agent's model API (%s) is not allowed: %s will not work", strings.Join(model, ", "), p.Agent.ID)
+	// Mistakes that would break the agent once enforced: its model API
+	// blocked, whether by default deny or by a deny rule. Some agents use one
+	// of several hosts depending on how they sign in (Codex: api.openai.com
+	// with an API key, chatgpt.com with a ChatGPT account), so blocking any of
+	// them can cut the agent off.
+	if p.Mode == Enforce && p.Agent.ID != "unknown" {
+		if blocked, all := p.blockedModelHosts(); len(blocked) > 0 {
+			who := p.Agent.ID
+			switch {
+			case p.Agent.ID == AnyAgent:
+				add(true, "network", []any{"network"}, "the model APIs of agents without their own policy are blocked (%s): those agents will lose their connection to their model", strings.Join(blocked, ", "))
+			case all:
+				add(true, "network", []any{"network"}, "the agent's model API (%s) is not allowed: %s will not work", strings.Join(blocked, ", "), who)
+			default:
+				add(true, "network", []any{"network"}, "part of the agent's model API is blocked (%s): %s may lose its connection to its model", strings.Join(blocked, ", "), who)
 			}
 		}
 	}
@@ -305,4 +310,31 @@ func (p *Policy) Expand(home, project string) *Policy {
 	}
 	cp.Filesystem = Filesystem{ReadWrite: exp(p.Filesystem.ReadWrite), ReadOnly: exp(p.Filesystem.ReadOnly), Deny: exp(p.Filesystem.Deny)}
 	return &cp
+}
+
+// blockedModelHosts lists the model hosts of the policy's agent (of every
+// known agent, for the default policy) that it does not let through on
+// port 443, and whether that is all of them.
+func (p *Policy) blockedModelHosts() (blocked []string, all bool) {
+	var hosts []string
+	if p.Agent.ID == AnyAgent {
+		seen := map[string]bool{}
+		for _, hs := range ModelHosts {
+			for _, h := range hs {
+				if !seen[h] {
+					seen[h] = true
+					hosts = append(hosts, h)
+				}
+			}
+		}
+		sort.Strings(hosts)
+	} else {
+		hosts = ModelHosts[p.Agent.ID]
+	}
+	for _, h := range hosts {
+		if d := p.DecideNetwork(h, nil, 443); d.Action != Allow {
+			blocked = append(blocked, h)
+		}
+	}
+	return blocked, len(hosts) > 0 && len(blocked) == len(hosts)
 }
