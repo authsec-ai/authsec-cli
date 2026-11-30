@@ -330,7 +330,7 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 			}
 		}
 	} else {
-		note("no network allow rules: the sandbox will have no outbound network")
+		note("no network allow rules: the sandbox reaches only the endpoints of the providers it is given (AuthSec credentials, --provider)")
 	}
 
 	if len(p.Commands.Deny)+len(p.Commands.Ask)+len(p.Commands.Allow) > 0 || len(p.MCPServers.Allow)+len(p.MCPServers.Deny) > 0 {

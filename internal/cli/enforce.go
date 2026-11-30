@@ -64,7 +64,7 @@ they change.`,
 }
 
 func callDaemon(req control.Request) (control.Response, error) {
-	resp, err := control.Call(control.SocketPath(), req, 10*time.Second)
+	resp, err := control.Call(controlSocket(), req, 10*time.Second)
 	if err != nil {
 		if strings.Contains(err.Error(), "not running") {
 			return resp, &ExitError{Code: ExitIO, Err: fmt.Errorf("%v\nstart it with: sudo authsec-cli daemon --policies %s", err, enforcementDir())}
@@ -321,7 +321,7 @@ func runClaudeHook(in io.Reader, out, errOut io.Writer, dir string) error {
 			rec.Path = d.What
 		}
 		// Best effort: the decision is made whether the daemon hears of it.
-		_, _ = control.Call(control.SocketPath(), control.Request{Op: control.OpReport, Record: rec}, 300*time.Millisecond)
+		_, _ = control.Call(controlSocket(), control.Request{Op: control.OpReport, Record: rec}, 300*time.Millisecond)
 	}
 	if b := enforce.HookOutput(d, p.Mode); b != nil {
 		_, _ = out.Write(append(b, '\n'))
@@ -541,7 +541,7 @@ func runEnforced(cmd *cobra.Command, args []string, o runOptions) error {
 	// Without the daemon, a default-deny network is limited by TCP port
 	// only: refuse unless asked.
 	daemonUp := false
-	if _, err := control.Call(control.SocketPath(), control.Request{Op: control.OpStatus}, 2*time.Second); err == nil {
+	if _, err := control.Call(controlSocket(), control.Request{Op: control.OpStatus}, 2*time.Second); err == nil {
 		daemonUp = true
 	}
 	if enforced.Network.Default == policy.Deny && !daemonUp && !o.noDaemon {
@@ -665,7 +665,7 @@ func confine(errOut io.Writer, job confineJob, inNamespace bool) error {
 		fmt.Fprintf(errOut, "authsec:   note: not isolated: reachable session sockets: %s\n", strings.Join(paths, ", "))
 	}
 	if job.Register {
-		if _, err := control.Call(control.SocketPath(), control.Request{Op: control.OpEnforcePID, PID: os.Getpid(), Agent: job.Agent}, 3*time.Second); err != nil {
+		if _, err := control.Call(controlSocket(), control.Request{Op: control.OpEnforcePID, PID: os.Getpid(), Agent: job.Agent}, 3*time.Second); err != nil {
 			return ioErr(fmt.Errorf("the daemon did not take the agent under host rules: %w", err))
 		}
 		fmt.Fprintf(errOut, "authsec:   destinations limited to the policy's hosts by the daemon\n")

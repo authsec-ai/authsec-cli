@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -156,5 +157,41 @@ true`
 				}
 			}
 		}
+	}
+}
+
+// A sandbox that is still being torn down holds on to its provider for a
+// moment: the delete is tried again. A provider that never lets go is
+// reported, and its token is revoked either way.
+func TestCredentialCleanup(t *testing.T) {
+	var revoked []string
+	prev := controlCall
+	t.Cleanup(func() { controlCall = prev })
+	controlCall = func(req control.Request) (control.Response, error) {
+		if req.Op == control.OpCredentialRevoke {
+			revoked = append(revoked, req.Credential.JTI)
+		}
+		return control.OK(nil), nil
+	}
+	refusals := map[string]int{"box-c1": 2, "box-c2": 1 << 30}
+	s := newSandboxCredentials("openshell", "box", "codex")
+	s.retryWait = time.Millisecond
+	s.openshell = func(_ context.Context, _ []string, args ...string) ([]byte, error) {
+		if len(args) == 3 && args[0] == "provider" && args[1] == "delete" && refusals[args[2]] > 0 {
+			refusals[args[2]]--
+			return []byte("Error: provider is in use by a sandbox\nmore"), fmt.Errorf("exit status 1")
+		}
+		return nil, nil
+	}
+	s.items = []*sandboxCredential{{provider: "box-c1", jti: "j1"}, {provider: "box-c2", jti: "j2"}}
+	left := s.cleanup()
+	if len(revoked) != 2 || revoked[0] != "j1" || revoked[1] != "j2" {
+		t.Errorf("revoked %v, want both tokens", revoked)
+	}
+	if refusals["box-c1"] != 0 {
+		t.Errorf("box-c1 not tried again")
+	}
+	if len(left) != 1 || !strings.Contains(left[0], "box-c2") || !strings.Contains(left[0], "in use by a sandbox") || strings.Contains(left[0], "more") {
+		t.Errorf("left = %q, want one note naming box-c2 with the first line of the refusal", left)
 	}
 }

@@ -35,9 +35,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// controlCall is the daemon; tests replace it.
+// controlSocket is the daemon every command here talks to; a full-chain test
+// points it at a daemon of its own.
+var controlSocket = control.SocketPath
+
+// controlCall is the daemon's credential desk; tests replace it.
 var controlCall = func(req control.Request) (control.Response, error) {
-	return control.Call(control.SocketPath(), req, 30*time.Second)
+	return control.Call(controlSocket(), req, 30*time.Second)
 }
 
 type sandboxCredential struct {
@@ -55,10 +59,11 @@ type sandboxCredentials struct {
 	items                 []*sandboxCredential
 	// openshell runs the CLI with extra environment; tests replace it.
 	openshell func(ctx context.Context, env []string, args ...string) ([]byte, error)
+	retryWait time.Duration // between refused provider deletes
 }
 
 func newSandboxCredentials(osBin, sandbox, agent string) *sandboxCredentials {
-	return &sandboxCredentials{osBin: osBin, sandbox: sandbox, agent: agent,
+	return &sandboxCredentials{osBin: osBin, sandbox: sandbox, agent: agent, retryWait: time.Second,
 		openshell: func(ctx context.Context, env []string, args ...string) ([]byte, error) {
 			c := exec.CommandContext(ctx, osBin, args...)
 			c.Env = append(os.Environ(), env...)
@@ -256,12 +261,36 @@ func (s *sandboxCredentials) revoke(jti string) {
 	}
 }
 
-// cleanup deletes the providers and revokes the tokens.
-func (s *sandboxCredentials) cleanup() {
+// cleanup revokes the tokens and deletes the providers, and says which
+// providers it could not delete.
+func (s *sandboxCredentials) cleanup() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	var left []string
 	for _, c := range s.items {
-		_, _ = s.openshell(ctx, nil, "provider", "delete", c.provider)
+		// The token dies first, whatever happens to the provider.
 		s.revoke(c.jti)
+		// OpenShell refuses to delete a provider while a sandbox that uses it
+		// is still being torn down, so a refusal is tried again for a while.
+		var out []byte
+		var err error
+		for try := 0; try < providerDeleteTries; try++ {
+			if out, err = s.openshell(ctx, nil, "provider", "delete", c.provider); err == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(s.retryWait):
+			}
+		}
+		if err != nil {
+			msg, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
+			left = append(left, fmt.Sprintf("could not delete OpenShell provider %s (its AuthSec token is revoked): %s; remove it with: openshell provider delete %s",
+				c.provider, msg, c.provider))
+		}
 	}
+	return left
 }
+
+// providerDeleteTries bounds the wait for a sandbox to let go of a provider.
+const providerDeleteTries = 10

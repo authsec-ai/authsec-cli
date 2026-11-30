@@ -70,7 +70,11 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 	relay := newDenialRelay(id, name, errOut)
 	creds := newSandboxCredentials(osBin, name, id)
 	credProviders, credNotes := creds.setup(context.Background())
-	defer creds.cleanup()
+	defer func() {
+		for _, n := range creds.cleanup() {
+			fmt.Fprintf(errOut, "authsec: %s\n", n)
+		}
+	}()
 	for _, n := range credNotes {
 		fmt.Fprintf(errOut, "authsec: %s\n", n)
 	}
@@ -86,6 +90,9 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 	}
 	fmt.Fprintf(errOut, "authsec: creating OpenShell sandbox %s from %s; the agent works on a copy of %s at %s\n", name, o.image, o.project, work)
 	if err := run(create, false); err != nil {
+		// A sandbox that failed to start can still exist (phase Error), and
+		// the providers it was given cannot be deleted while it does.
+		_ = exec.Command(osBin, "sandbox", "delete", name).Run()
 		return ioErr(fmt.Errorf("openshell sandbox create: %w", err))
 	}
 	if !o.keep {
@@ -196,7 +203,7 @@ const maxSandboxName = 19
 // reportSandbox tells the daemon about a sandbox; without a daemon there is
 // no one to tell, and the agent runs all the same.
 func reportSandbox(s control.Sandbox) {
-	_, _ = control.Call(control.SocketPath(), control.Request{Op: control.OpSandbox, Sandbox: &s}, 3*time.Second)
+	_, _ = control.Call(controlSocket(), control.Request{Op: control.OpSandbox, Sandbox: &s}, 3*time.Second)
 }
 
 func sandboxName(id string, pid int) string {
@@ -296,7 +303,7 @@ type denialRelay struct {
 func newDenialRelay(agent, sandbox string, errOut io.Writer) *denialRelay {
 	r := &denialRelay{agent: agent, sandbox: sandbox, errOut: errOut, toDaemon: true}
 	r.report = func(rec events.Record) error {
-		_, err := control.Call(control.SocketPath(), control.Request{Op: control.OpReport, Record: &rec}, 5*time.Second)
+		_, err := control.Call(controlSocket(), control.Request{Op: control.OpReport, Record: &rec}, 5*time.Second)
 		return err
 	}
 	return r
