@@ -64,7 +64,17 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 		return ioErr(err)
 	}
 	tmp.Close()
-	create, execArgs = openshellCommands(name, o.image, tmp.Name(), o.project, work, o.providers, args)
+	// AuthSec credentials the console granted the agent: OpenShell providers
+	// the sandbox starts with. Deleted (and the tokens revoked) after the
+	// sandbox is.
+	relay := newDenialRelay(id, name, errOut)
+	creds := newSandboxCredentials(osBin, name, id)
+	credProviders, credNotes := creds.setup(context.Background())
+	defer creds.cleanup()
+	for _, n := range credNotes {
+		fmt.Fprintf(errOut, "authsec: %s\n", n)
+	}
+	create, execArgs = openshellCommands(name, o.image, tmp.Name(), o.project, work, append(append([]string(nil), o.providers...), credProviders...), args)
 
 	run := func(a []string, interactive bool) error {
 		c := exec.Command(osBin, a...)
@@ -84,7 +94,6 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 
 	// OpenShell's decisions go to the AuthSec log while the agent runs.
 	ctx, stop := context.WithCancel(context.Background())
-	relay := newDenialRelay(id, name, errOut)
 	var wg sync.WaitGroup
 
 	// The daemon, when it runs, shows the sandbox in the console.

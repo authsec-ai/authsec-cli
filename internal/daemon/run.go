@@ -318,6 +318,11 @@ func Run(ctx context.Context, opt Options) error {
 	var linkCmds <-chan link.Command
 	shareAgents := func() {}
 	sandboxes := newSandboxRegistry()
+	var creds credentialer
+	if c, ok := opt.Link.(credentialer); ok && opt.Link != nil {
+		creds = c
+	}
+	desk := newCredentialDesk(creds, write)
 	shareSandboxes := func() {
 		if opt.Link != nil {
 			opt.Link.SetSandboxes(sandboxes.list())
@@ -393,6 +398,15 @@ func Run(ctx context.Context, opt Options) error {
 		case r := <-resolvedCh:
 			eng.DNS(r.host, r.ips, 10*time.Minute)
 		case c := <-calls:
+			if isCredentialOp(c.req.Op) {
+				// These go to the control plane: never on the daemon's loop.
+				go func(c ctlCall) {
+					cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					defer cancel()
+					c.reply <- desk.handle(cctx, c.req, c.peer)
+				}(c)
+				continue
+			}
 			resp := handleCall(c, eng, m, sandboxes, write, func() { reloadAll("reload") })
 			if c.req.Op == control.OpSandbox && resp.OK {
 				shareSandboxes()

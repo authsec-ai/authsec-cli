@@ -61,6 +61,15 @@ about 40 seconds of being saved in the console; file rules apply when the
 agent is started again.
 Credentials come from OpenShell providers, never the command line.
 `build/openshell/agents.Dockerfile` builds an image with Codex and Claude Code.
+AuthSec credentials: when an admin grants the agent a resource server in the
+console (agent, machine account, resource, scopes, on behalf of a user), the
+run gets a short-lived AuthSec token from the daemon and gives it to
+OpenShell: the agent sees a placeholder in `$AUTHSEC_TOKEN`, and OpenShell
+adds the real token only to requests to that resource server. One token per
+run, for the grant's maximum lifetime (OpenShell 0.1.9 gives a changed
+credential only to new processes), revoked when the agent exits. The daemon
+answers only a caller running as the grant's machine account (or root), and
+needs enforcement turned on for the machine in the console.
 
 **Detections** (daemon, and `authsec-cli detect`): `artex_present` (ARTEX, an
 autonomous AI pentest agent, by its binary, `ARTEX_*` variables, ports, files
