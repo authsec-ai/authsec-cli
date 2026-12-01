@@ -11,10 +11,10 @@ authsec-cli agents --watch 5s         # print agents as they start and stop
 authsec-cli scan                      # agent settings, MCP servers, risks (offline)
 sudo authsec-cli daemon               # follow agents, log what they do
 sudo authsec-cli daemon install       # the same as a systemd service
-authsec-cli access claude-code        # files, network, services, programs
-authsec-cli policy generate           # one YAML policy per agent in ./policies
+sudo authsec-cli access claude-code   # files, network, services, programs (the daemon's log is root's)
+sudo authsec-cli policy generate      # one YAML policy per installed agent in ./policies, left yours
 authsec-cli policy edit claude-code   # opens vi, checks the file on save
-authsec-cli policy check              # validate, and replay recent activity
+sudo authsec-cli policy check         # validate, and replay recent activity
 sudo authsec-cli daemon --policies ./policies   # enforce mode: enforce policies
 sudo authsec-cli quarantine codex     # freeze an agent and cut its network
 sudo authsec-cli release codex

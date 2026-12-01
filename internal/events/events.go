@@ -172,6 +172,9 @@ func Read(path string, since time.Time) ([]Record, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
+			if os.IsPermission(err) {
+				return nil, fmt.Errorf("the daemon's log %s is readable only by root: run this command with sudo, or pass --log", p)
+			}
 			return nil, err
 		}
 		found = true
@@ -207,7 +210,7 @@ func scan(r io.Reader, since time.Time) []Record {
 // otherwise the user's state directory.
 func DefaultPath() string {
 	if os.Geteuid() == 0 {
-		return "/var/lib/authsec/events.jsonl"
+		return SystemPath
 	}
 	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
 		return filepath.Join(d, "authsec", "events.jsonl")
@@ -217,12 +220,26 @@ func DefaultPath() string {
 }
 
 // ReadablePath returns the log a reader should use: the system log if it is
-// readable, else the user's.
+// readable, else the user's. When the user has no log of their own and the
+// system log exists but only root may read it, it returns the system log, so
+// that reading it says so instead of reporting no log at all.
 func ReadablePath() string {
-	sys := "/var/lib/authsec/events.jsonl"
-	if f, err := os.Open(sys); err == nil {
+	return readablePath(SystemPath, DefaultPath())
+}
+
+// SystemPath is the system daemon's log.
+const SystemPath = "/var/lib/authsec/events.jsonl"
+
+func readablePath(sys, own string) string {
+	f, err := os.Open(sys)
+	if err == nil {
 		f.Close()
 		return sys
 	}
-	return DefaultPath()
+	if os.IsPermission(err) {
+		if _, err := os.Stat(own); os.IsNotExist(err) {
+			return sys
+		}
+	}
+	return own
 }

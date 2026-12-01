@@ -3,6 +3,7 @@ package events
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -53,5 +54,39 @@ func TestWriteRotateRead(t *testing.T) {
 	}
 	if _, err := Read(filepath.Join(t.TempDir(), "none.jsonl"), time.Time{}); err == nil {
 		t.Error("missing log should be an error")
+	}
+}
+
+// A user without a log of their own, on a machine whose daemon log only root
+// may read, is told so: not that there is no log (is the daemon running?).
+func TestUnreadableDaemonLogIsNamed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	dir := t.TempDir()
+	sys := filepath.Join(dir, "events.jsonl")
+	if err := os.WriteFile(sys, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sys, 0); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(dir, "own", "events.jsonl")
+	if got := readablePath(sys, own); got != sys {
+		t.Fatalf("readablePath = %s, want the daemon's log %s", got, sys)
+	}
+	_, err := Read(sys, time.Time{})
+	if err == nil || !strings.Contains(err.Error(), "readable only by root") {
+		t.Fatalf("Read: %v, want it to say the log is readable only by root", err)
+	}
+	// The user's own log, once there, is used instead.
+	if err := os.MkdirAll(filepath.Dir(own), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(own, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readablePath(sys, own); got != own {
+		t.Fatalf("readablePath = %s, want the user's own log %s", got, own)
 	}
 }
