@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,7 +79,9 @@ func newPolicyGenerateCmd() *cobra.Command {
 			// Installed agents and their configured MCP servers.
 			names := map[string]string{}
 			mcp := map[string][]string{}
-			if r, err := scan.Run(scan.Options{KnownProjects: true, Only: []finding.Kind{finding.Agent, finding.MCPServer}, CLIVersion: Version}); err == nil {
+			// Under sudo, the agents installed are the invoking user's, not root's.
+			invoker, underSudo := sudoInvoker()
+			if r, err := scan.Run(scan.Options{Home: invoker.home, KnownProjects: true, Only: []finding.Kind{finding.Agent, finding.MCPServer}, CLIVersion: Version}); err == nil {
 				for _, f := range r.Findings {
 					switch f.Kind {
 					case finding.Agent:
@@ -101,15 +104,31 @@ func newPolicyGenerateCmd() *cobra.Command {
 			if only != "" && len(ids) == 0 {
 				return usageErr("--agent %s: not seen running and not installed", only)
 			}
+			_, dirErr := os.Stat(dir)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return ioErr(err)
 			}
+			// Files written under sudo in the invoking user's home stay
+			// theirs, so that they can edit them without sudo.
+			giveBack := underSudo && invoker.home != "" && within(dir, invoker.home)
+			if giveBack && os.IsNotExist(dirErr) {
+				_ = os.Chown(dir, invoker.uid, invoker.gid)
+			}
 			wrote, failed := 0, 0
-			write := func(file string, g *policy.Generated) error {
+			// write writes one policy file. An existing file is kept unless
+			// --force, or unless it still holds exactly unedited, the
+			// policy replaceable (a defaults-only one written before the
+			// agent was seen running).
+			write := func(file string, g *policy.Generated, replaceable *policy.Policy, note string) error {
 				path := filepath.Join(dir, file)
+				verb := "wrote   "
 				if _, err := os.Stat(path); err == nil && !force {
-					fmt.Fprintf(w, "  kept     %s (exists; --force to replace)\n", path)
-					return nil
+					old := policy.Load(path)
+					if replaceable == nil || old.Policy == nil || !old.OK() || !samePolicy(old.Policy, replaceable) {
+						fmt.Fprintf(w, "  kept     %s (exists; --force to replace)\n", path)
+						return nil
+					}
+					verb = "replaced"
 				}
 				data := policy.Render(g)
 				// What is written must read back as exactly the policy that
@@ -121,31 +140,51 @@ func newPolicyGenerateCmd() *cobra.Command {
 				if err := os.WriteFile(path, data, 0o644); err != nil {
 					return err
 				}
+				if giveBack {
+					_ = os.Chown(path, invoker.uid, invoker.gid)
+				}
 				wrote++
 				p := g.Policy
-				fmt.Fprintf(w, "  wrote    %-34s %d destinations, %d paths, %d MCP servers\n", path,
-					len(p.Network.Allow), len(p.Filesystem.ReadWrite)+len(p.Filesystem.ReadOnly), len(p.MCPServers.Allow))
+				if note == "" {
+					note = fmt.Sprintf("%d destinations, %d paths, %d programs, %d MCP servers",
+						len(p.Network.Allow), len(p.Filesystem.ReadWrite)+len(p.Filesystem.ReadOnly), len(p.Programs.Allow), len(p.MCPServers.Allow))
+				}
+				if verb == "replaced" {
+					note += " (it held defaults only, unedited)"
+				}
+				fmt.Fprintf(w, "  %s %-34s %s\n", verb, path, note)
 				return nil
 			}
 			fmt.Fprintf(w, "Policies in %s/ (activity from %s):\n", dir, logOrNone(recs, logPath))
+			defaultsOnly := 0
 			for _, id := range ids {
+				// What an agent not seen running gets: defaults only.
+				defaults := policy.Generate(policy.GenInput{AgentID: id, AgentName: names[id], MCPConfigured: mcp[id],
+					Since: from, Now: now, Version: Version})
 				s, seen := activity[id]
-				if !seen {
-					fmt.Fprintf(w, "  skipped  %-34s installed, not seen running: default.yaml applies until it is\n", id)
-					continue
+				var err error
+				if seen {
+					in := policy.GenInput{AgentID: id, AgentName: names[id], MCPConfigured: mcp[id], Home: homeOf(s.Users),
+						Since: from, Now: now, Version: Version, Activity: &s}
+					err = write(id+".yaml", policy.Generate(in), defaults.Policy, "")
+				} else {
+					defaultsOnly++
+					err = write(id+".yaml", defaults, nil, "defaults only: installed, not seen running")
 				}
-				in := policy.GenInput{AgentID: id, AgentName: names[id], MCPConfigured: mcp[id], Home: homeOf(s.Users),
-					Since: from, Now: now, Version: Version, Activity: &s}
-				if err := write(id+".yaml", policy.Generate(in)); err != nil {
+				if err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "  failed   %s: %v\n", id, err)
 					failed++
 				}
 			}
 			if only == "" {
-				if err := write("default.yaml", policy.DefaultPolicy(Version, now)); err != nil {
+				if err := write("default.yaml", policy.DefaultPolicy(Version, now), nil, ""); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "  failed   default.yaml: %v\n", err)
 					failed++
 				}
+			}
+			if defaultsOnly > 0 {
+				fmt.Fprintf(w, "\nAgents not seen running have defaults only. Once the daemon has seen them run,\n"+
+					"generate again: a defaults-only file you have not edited is replaced.\n")
 			}
 			if wrote > 0 {
 				fmt.Fprintf(w, "\nNext: review and edit them (vi %s/<agent>.yaml or authsec-cli policy edit <agent>),\nthen run: authsec-cli policy check --dir %s\n", dir, dir)
@@ -530,6 +569,40 @@ func hasErrors(issues []policy.Issue) bool {
 		}
 	}
 	return false
+}
+
+type invoking struct {
+	home     string
+	uid, gid int
+}
+
+// sudoInvoker returns the user who ran this command through sudo, when it
+// runs as root under sudo.
+func sudoInvoker() (invoking, bool) {
+	name := os.Getenv("SUDO_USER")
+	if os.Geteuid() != 0 || name == "" || name == "root" {
+		return invoking{}, false
+	}
+	u, err := user.Lookup(name)
+	if err != nil {
+		return invoking{}, false
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return invoking{}, false
+	}
+	return invoking{home: u.HomeDir, uid: uid, gid: gid}, true
+}
+
+// within reports whether path is dir or inside it.
+func within(path, dir string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), abs)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // homeOf returns the home directory of the first user an agent ran as.

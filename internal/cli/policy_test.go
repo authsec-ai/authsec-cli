@@ -122,3 +122,94 @@ func TestPolicyEditRunsEditorAndChecks(t *testing.T) {
 		t.Errorf("broken edit: exit %d\n%s", exitCode(err), outBuf.String())
 	}
 }
+
+// An installed agent not seen running gets a defaults-only policy that can be
+// edited at once; once it has been seen running, generate replaces that file
+// unless it was edited.
+func TestPolicyGenerateInstalledNotSeenRunning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = \"x\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pol := filepath.Join(home, "policies")
+	empty := filepath.Join(home, "none.jsonl")
+	out, err := run("policy", "generate", "--dir", pol, "--log", empty, "--agent", "codex")
+	if err != nil || !strings.Contains(out, "defaults only: installed, not seen running") {
+		t.Fatalf("generate before codex ran: %v\n%s", err, out)
+	}
+	file := filepath.Join(pol, "codex.yaml")
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("no policy for an installed agent:\n%s", out)
+	}
+	if !strings.Contains(string(before), "Not seen running: defaults only") {
+		t.Errorf("defaults-only header missing:\n%s", before)
+	}
+
+	// Codex runs; generating again replaces the unedited defaults.
+	logPath := filepath.Join(home, "events.jsonl")
+	w, err := events.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx := &events.Agent{ID: "codex", Name: "Codex", PID: 20}
+	now := time.Now().Add(-time.Hour)
+	for _, r := range []events.Record{
+		{Time: now, Type: events.AgentStarted, Agent: cx},
+		{Time: now, Type: events.Network, Agent: cx, Dst: &events.Dst{IP: "140.82.112.3", Port: 443, Host: "github.com"}},
+	} {
+		if err := w.Write(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Close()
+	out, err = run("policy", "generate", "--dir", pol, "--log", logPath, "--agent", "codex")
+	if err != nil || !strings.Contains(out, "replaced") {
+		t.Fatalf("unedited defaults not replaced: %v\n%s", err, out)
+	}
+	if out, _ := run("policy", "test", "codex", "--dir", pol, "--host", "github.com"); !strings.Contains(out, "ALLOW") {
+		t.Errorf("observed destination not in the replaced policy:\n%s", out)
+	}
+
+	// An edited defaults-only file is kept.
+	if err := os.WriteFile(file, before, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(before), "\nmode: monitor", "\nmode: enforce", 1)
+	if edited == string(before) {
+		t.Fatalf("no mode line to edit:\n%s", before)
+	}
+	if err := os.WriteFile(file, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, _ = run("policy", "generate", "--dir", pol, "--log", logPath, "--agent", "codex")
+	if !strings.Contains(out, "kept") {
+		t.Errorf("edited policy replaced:\n%s", out)
+	}
+	if got, _ := os.ReadFile(file); string(got) != edited {
+		t.Errorf("edited policy changed")
+	}
+}
+
+func TestWithin(t *testing.T) {
+	home := t.TempDir()
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{home, true},
+		{filepath.Join(home, "policies"), true},
+		{home + "-other", false},
+		{filepath.Dir(home), false},
+		{filepath.Join(home, "..", "x"), false},
+	} {
+		if got := within(c.path, home); got != c.want {
+			t.Errorf("within(%s, %s) = %v, want %v", c.path, home, got, c.want)
+		}
+	}
+}

@@ -118,7 +118,7 @@ func Generate(in GenInput) *Generated {
 		g.Header = append(g.Header, fmt.Sprintf("From activity %s to %s: %d destinations, %d files, %d programs.",
 			a.FirstSeen.Local().Format("Jan 2 15:04"), a.LastSeen.Local().Format("Jan 2 15:04"), len(a.Destinations), len(a.Files), len(a.Commands)))
 	} else {
-		g.Header = append(g.Header, "Not seen running: defaults only. Run 'sudo authsec-cli daemon' for a while and generate again.")
+		g.Header = append(g.Header, "Not seen running: defaults only. Generate again once the daemon has seen it run: this file is replaced unless you edit it.")
 	}
 	g.Header = append(g.Header,
 		"mode: monitor logs what would be blocked; change it to enforce to block.",
