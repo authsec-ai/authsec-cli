@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 LDFLAGS := -s -w -X github.com/authsec-ai/authsec-cli/internal/cli.Version=$(VERSION) -X github.com/authsec-ai/authsec-cli/internal/cli.Commit=$(COMMIT)
 
-.PHONY: build test vet lint golden cross release collector-image clean bpf ebpf-test
+.PHONY: build test vet lint golden cross release collector-image clean bpf ebpf-test execguard-test
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/authsec-cli ./cmd/authsec-cli
@@ -20,16 +20,21 @@ lint: vet
 golden:
 	go test ./internal/scan -run Golden -update
 
-# Rebuild the eBPF object (clang in Docker; the object is committed).
+# Rebuild the eBPF objects (clang in Docker; the objects are committed).
 BPF_CFLAGS := -O2 -g -Wall -Werror -target bpf
 bpf:
 	docker build -q -t authsec-cli-bpf -f build/bpf.Dockerfile build/ >/dev/null
 	docker run --rm -u $(shell id -u):$(shell id -g) -v $(CURDIR):/src authsec-cli-bpf \
-	  sh -c 'clang $(BPF_CFLAGS) -I/usr/include/x86_64-linux-gnu -I/usr/include/aarch64-linux-gnu -c internal/sensor/bpf/sensor.c -o internal/sensor/bpf/sensor.o && llvm-strip -g internal/sensor/bpf/sensor.o'
+	  sh -c 'for o in internal/sensor/bpf/sensor internal/execguard/bpf/execguard; do \
+	    clang $(BPF_CFLAGS) -I/usr/include/x86_64-linux-gnu -I/usr/include/aarch64-linux-gnu -c $$o.c -o $$o.o && llvm-strip -g $$o.o || exit 1; done'
 
 # Load the sensor for real (root in a privileged container) and check it.
 ebpf-test:
 	bash scripts/ebpf-smoke.sh
+
+# Load the exec guard for real and check what it refuses.
+execguard-test:
+	bash scripts/execguard-smoke.sh
 
 # The release targets build from any host (no cgo).
 cross:
