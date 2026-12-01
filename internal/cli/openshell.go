@@ -64,21 +64,7 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 		return ioErr(err)
 	}
 	tmp.Close()
-	// AuthSec credentials the console granted the agent: OpenShell providers
-	// the sandbox starts with. Deleted (and the tokens revoked) after the
-	// sandbox is.
-	relay := newDenialRelay(id, name, errOut)
-	creds := newSandboxCredentials(osBin, name, id)
-	credProviders, credNotes := creds.setup(context.Background())
-	defer func() {
-		for _, n := range creds.cleanup() {
-			fmt.Fprintf(errOut, "authsec: %s\n", n)
-		}
-	}()
-	for _, n := range credNotes {
-		fmt.Fprintf(errOut, "authsec: %s\n", n)
-	}
-	create, execArgs = openshellCommands(name, o.image, tmp.Name(), o.project, work, append(append([]string(nil), o.providers...), credProviders...), args)
+	create, execArgs = openshellCommands(name, o.image, tmp.Name(), o.project, work, o.providers, args)
 
 	run := func(a []string, interactive bool) error {
 		c := exec.Command(osBin, a...)
@@ -90,8 +76,7 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 	}
 	fmt.Fprintf(errOut, "authsec: creating OpenShell sandbox %s from %s; the agent works on a copy of %s at %s\n", name, o.image, o.project, work)
 	if err := run(create, false); err != nil {
-		// A sandbox that failed to start can still exist (phase Error), and
-		// the providers it was given cannot be deleted while it does.
+		// A sandbox that failed to start can still exist (phase Error).
 		_ = exec.Command(osBin, "sandbox", "delete", name).Run()
 		return ioErr(fmt.Errorf("openshell sandbox create: %w", err))
 	}
@@ -101,6 +86,7 @@ func runOpenShell(cmd *cobra.Command, p *policy.Policy, id string, args []string
 
 	// OpenShell's decisions go to the AuthSec log while the agent runs.
 	ctx, stop := context.WithCancel(context.Background())
+	relay := newDenialRelay(id, name, errOut)
 	var wg sync.WaitGroup
 
 	// The daemon, when it runs, shows the sandbox in the console.

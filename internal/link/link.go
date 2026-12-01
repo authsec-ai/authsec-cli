@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/authsec-ai/authsec-cli/internal/access"
@@ -82,15 +81,6 @@ type Link struct {
 	reported  map[string]bool // agent ids reported running
 	etag      string
 	log       func(events.Record)
-
-	// act is the actuation state the loop last published, for callers on
-	// other goroutines (the daemon's credential requests).
-	act atomic.Pointer[actuationState]
-}
-
-type actuationState struct {
-	on    bool
-	token string
 }
 
 // New builds a link. It does nothing until Run.
@@ -215,7 +205,6 @@ func (l *Link) makeActuation() error {
 // Register announces the machine once (connect uses it to check a
 // configuration).
 func (l *Link) Register(ctx context.Context) (*Registered, error) {
-	defer l.publishActuation()
 	_, rt, _ := l.snapshot()
 	r := Registration{WorkspaceID: l.cfg.WorkspaceID, Kind: SourceKind, InstanceID: "host:" + l.mid,
 		DisplayName: l.host, ClusterName: l.host, AgentVersion: l.opt.Version, Status: "healthy",
@@ -653,7 +642,6 @@ func (l *Link) runInstructions(ctx context.Context) {
 	if err != nil {
 		if StatusOf(err) == http.StatusUnauthorized {
 			l.actuation = "off"
-			l.publishActuation()
 		}
 		l.opt.Status("control plane instructions: " + err.Error())
 		return
@@ -688,49 +676,4 @@ func (l *Link) runInstructions(ctx context.Context) {
 			l.opt.Status("control plane report: " + err.Error())
 		}
 	}
-}
-
-/* ------------------------------ credentials ------------------------------ */
-
-// ErrNoMachineCredential: the machine has no actuation credential, which
-// credentials need: enforcement is not on for it in the console.
-var ErrNoMachineCredential = errors.New("credentials need enforcement turned on for this machine in the console")
-
-func (l *Link) publishActuation() {
-	l.act.Store(&actuationState{on: l.actuation == "on" && l.actToken != "", token: l.actToken})
-}
-
-func (l *Link) machineCredential() (string, error) {
-	if s := l.act.Load(); s != nil && s.on {
-		return s.token, nil
-	}
-	return "", ErrNoMachineCredential
-}
-
-// CredentialGrants lists an agent's grants on this machine; available is
-// false when the deployment does not issue AuthSec tokens.
-func (l *Link) CredentialGrants(ctx context.Context, agent string) ([]control.CredentialGrant, bool, error) {
-	tok, err := l.machineCredential()
-	if err != nil {
-		return nil, false, err
-	}
-	return l.client.CredentialGrants(ctx, tok, agent)
-}
-
-// MintCredential gets a token under a grant.
-func (l *Link) MintCredential(ctx context.Context, r control.CredentialRequest) (*control.Credential, error) {
-	tok, err := l.machineCredential()
-	if err != nil {
-		return nil, err
-	}
-	return l.client.MintCredential(ctx, tok, r)
-}
-
-// RevokeCredential revokes a token this machine was issued.
-func (l *Link) RevokeCredential(ctx context.Context, jti string) error {
-	tok, err := l.machineCredential()
-	if err != nil {
-		return err
-	}
-	return l.client.RevokeCredential(ctx, tok, jti)
 }
