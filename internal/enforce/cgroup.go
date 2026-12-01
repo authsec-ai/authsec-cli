@@ -46,6 +46,9 @@ func (c Cgroups) Rel(name string) string { return CgroupParent + "/" + name }
 
 func (c Cgroups) dir(name string) string { return filepath.Join(c.Root, CgroupParent, name) }
 
+// Path is a group's folder.
+func (c Cgroups) Path(name string) string { return c.dir(name) }
+
 // Ensure creates a group.
 func (c Cgroups) Ensure(name string) error {
 	if !validName(name) {

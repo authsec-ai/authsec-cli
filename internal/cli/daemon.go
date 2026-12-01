@@ -37,7 +37,7 @@ func newDaemonCmd() *cobra.Command {
 		noConnect                       bool
 		collectorState                  string
 		quarantineThreats, siemInsecure bool
-		poll                            time.Duration
+		poll, minRehearsal              time.Duration
 		siemSpecs                       []string
 	)
 	run := func(cmd *cobra.Command, _ []string) error {
@@ -81,8 +81,11 @@ func newDaemonCmd() *cobra.Command {
 			defer sk.Close()
 			sinks = append(sinks, sk)
 		}
+		if minRehearsal < 0 {
+			return usageErr("--min-rehearsal must not be negative")
+		}
 		opts := daemon.Options{LogPath: logPath, PolicyDir: policies, NoEBPF: noEBPF, NoEnforce: noEnforce, Poll: poll,
-			Status: cmd.ErrOrStderr(), Detect: !noDetect, QuarantineThreats: quarantineThreats, SIEM: sinks}
+			Status: cmd.ErrOrStderr(), Detect: !noDetect, QuarantineThreats: quarantineThreats, SIEM: sinks, MinRehearsal: minRehearsal}
 		if collectorState != "" {
 			// A v2 collector (authsec-local): enrolled, synced through
 			// /api/iga/v2/agent-sync, policies delivered signed.
@@ -138,6 +141,7 @@ process table and logs agents and their connections, but not files.`,
 		c.Flags().BoolVar(&noEnforce, "no-enforce", false, "log what policies would block, block nothing")
 		c.Flags().BoolVar(&noDetect, "no-detect", false, "turn off threat detections (ARTEX, offensive tools, connection fan-out)")
 		c.Flags().BoolVar(&quarantineThreats, "quarantine-threats", false, "quarantine an agent on a high-severity detection")
+		c.Flags().DurationVar(&minRehearsal, "min-rehearsal", DefaultMinRehearsal, "how long a policy's programs list must rehearse without a refusal before programs.mode: enforce refuses anything (0: at once)")
 		c.Flags().StringArrayVar(&siemSpecs, "siem", nil, "forward records to a SIEM: syslog+udp|tcp|tls://host:port, webhook+https://..., splunk+https://host:8088 (repeatable)")
 		c.Flags().StringVar(&siemTokenEnv, "siem-token-env", "AUTHSEC_SIEM_TOKEN", "environment variable holding the SIEM token (the name, never the value)")
 		c.Flags().BoolVar(&siemInsecure, "siem-insecure", false, "do not verify the SIEM's TLS certificate (testing only)")
@@ -162,6 +166,7 @@ func newDaemonInstallCmd(logPath *string) *cobra.Command {
 		siemSpecs                   []string
 		tokenEnv                    string
 		quarantineThreats, noDetect bool
+		minRehearsal                time.Duration
 	)
 	c := &cobra.Command{
 		Use:   "install",
@@ -188,6 +193,12 @@ unit.`,
 			if noDetect {
 				extra = append(extra, "--no-detect")
 			}
+			if minRehearsal != DefaultMinRehearsal {
+				if minRehearsal < 0 {
+					return usageErr("--min-rehearsal must not be negative")
+				}
+				extra = append(extra, "--min-rehearsal", minRehearsal.String())
+			}
 			return installService(cmd.OutOrStdout(), *logPath, extra)
 		},
 	}
@@ -195,8 +206,13 @@ unit.`,
 	c.Flags().StringVar(&tokenEnv, "siem-token-env", "", "name of the token variable set in /etc/authsec/siem.env")
 	c.Flags().BoolVar(&quarantineThreats, "quarantine-threats", false, "quarantine an agent on a high-severity detection")
 	c.Flags().BoolVar(&noDetect, "no-detect", false, "turn off threat detections")
+	c.Flags().DurationVar(&minRehearsal, "min-rehearsal", DefaultMinRehearsal, "how long a programs list must rehearse without a refusal before it is enforced")
 	return c
 }
+
+// DefaultMinRehearsal is how long a programs list rehearses, unchanged and
+// without a refusal, before programs.mode: enforce refuses anything.
+const DefaultMinRehearsal = 24 * time.Hour
 
 // systemdQuote quotes one ExecStart argument.
 func systemdQuote(a string) string {

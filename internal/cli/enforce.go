@@ -110,15 +110,33 @@ func enforceStatus(w io.Writer) error {
 	for _, a := range st.Agents {
 		state := "monitor"
 		if g, ok := enforced[a.PID]; ok {
-			state = "ENFORCED"
-			if g.Quarantined {
+			switch {
+			case g.Quarantined:
 				state = "QUARANTINED (frozen, no network)"
-			} else if g.Forced {
-				state += " (run --enforce)"
+			case g.ProgramsOnly:
+				state = "monitor, programs checked"
+			default:
+				state = "ENFORCED"
+				if g.Forced {
+					state += " (run --enforce)"
+				}
+				state += fmt.Sprintf(", %d allowed addresses", g.Allowed)
 			}
-			state += fmt.Sprintf(", %d allowed addresses", g.Allowed)
 		}
 		fmt.Fprintf(w, "  %-24s pid %-8d %s\n", a.Name, a.PID, state)
+	}
+	if len(e.Programs) > 0 {
+		fmt.Fprintf(w, "\nprograms (checked at exec):\n")
+		for _, p := range e.Programs {
+			line := fmt.Sprintf("  %-24s %-9s %d programs, %d running instance(s)", p.Policy, strings.ToUpper(p.Mode), p.Files, p.Instance)
+			if p.Missing > 0 {
+				line += fmt.Sprintf(", %d listed paths not found", p.Missing)
+			}
+			if !p.Waits.IsZero() {
+				line += ", enforce from " + p.Waits.Local().Format("Jan 2 15:04") + " if no refusal until then"
+			}
+			fmt.Fprintln(w, line)
+		}
 	}
 	return nil
 }

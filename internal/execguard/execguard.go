@@ -55,8 +55,8 @@ type Refusal struct {
 	Cgroup uint64
 	Slot   uint32
 	Mode   Mode
-	PID    int
-	PPID   int
+	PID    int // in the daemon's PID namespace (0: not in it)
+	PPID   int // the kernel's number when the daemon runs in the kernel's namespace, else 0
 	Ident  Ident
 	Comm   string
 	Path   string // as the caller named it

@@ -35,6 +35,7 @@ sudo authsec-cli connect --url https://api.authsec.ai --workspace <id> --token-s
 |---|---|---|
 | Network | nftables per agent cgroup: only the policy's hosts and ports | Landlock: only the policy's TCP ports; hosts too when the daemon runs |
 | Commands | a denied program the agent starts is stopped at once | same |
+| Programs | `programs` list: an unlisted binary is refused at exec (BPF LSM) | same, with the daemon |
 | Files | logged | Landlock: only the policy's paths |
 | Claude Code | PreToolUse hook decides every tool call; fails closed | same |
 | Quarantine | frozen, no network; new instances too, until released | — |
@@ -43,6 +44,22 @@ Limits (details in [docs/notes/enforcement-formats.md](docs/notes/enforcement-fo
 - files of an already-running agent are only logged;
 - work handed to processes outside the agent's tree (`systemd-run --user`, `docker run`, an existing tmux) is not enforced, so generated policies ask before those commands;
 - IP rules cannot tell apart host names that share an address.
+
+**Programs (exec allowlist):** a policy's `programs` section lists the
+binaries the agent may start (absolute paths, `{home}`, `*` within a folder,
+`**` at any depth). The kernel checks every exec in the agent's cgroup with a
+BPF LSM program, by the file itself (device, inode, generation), so a link,
+a copy or a rename of an allowed binary gets nothing. It ships disarmed and
+is armed in steps: `observe` (log only; what `policy generate` writes, listing
+what each agent ran), `rehearse` (log what would be refused), `enforce`
+(refuse with EPERM). The daemon arms `enforce` only after the same list has
+rehearsed for `--min-rehearsal` (default 24h) without a would-be refusal;
+`authsec-cli enforce status` shows when. `policy test AGENT --program PATH`
+asks the list about one file. Needs root, the BPF LSM active (`bpf` in
+`/sys/kernel/security/lsm`; Ubuntu 24.04 and later have it) and BTF. Limits:
+an allowed interpreter runs any script given as an argument (`sh x.sh`,
+`python -c`), the dynamic loader runs any file (`policy check` warns), and a
+listed file the agent can write keeps its permission when rewritten in place.
 
 **OpenShell sandbox:** `authsec-cli run --enforce --sandbox openshell --image
 IMAGE [--provider NAME] -- AGENT` runs the agent in an NVIDIA OpenShell

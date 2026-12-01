@@ -82,8 +82,8 @@ struct refusal {
 	__u64 cgroup;
 	__u32 slot;
 	__u32 mode;
-	__u32 pid;  // tgid
-	__u32 ppid;
+	__u32 pid;  // tgid, in the reporter's PID namespace (0: not in it)
+	__u32 ppid; // the kernel's number, only when reporting in the kernel's
 	struct ident id;
 	char comm[TASK_COMM_LEN];
 	char path[PATH_LEN]; // as the caller named it
@@ -135,6 +135,20 @@ struct {
 	__type(value, struct ident);
 } learned SEC(".maps");
 
+// reporter: the daemon's PID namespace; refusals name processes as it sees
+// them (it may run in a container). ns_ino 0: the kernel's own numbers.
+struct pidns {
+	__u64 dev;
+	__u64 ino;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pidns);
+} reporter SEC(".maps");
+
 // lost counts refusals not reported because the ring buffer was full.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -175,6 +189,13 @@ int exec_check(unsigned long long *ctx)
 		e->mode = a->mode;
 		e->pid = bpf_get_current_pid_tgid() >> 32;
 		e->ppid = BPF_CORE_READ(task, real_parent, tgid);
+		__u32 zero = 0;
+		struct pidns *ns = bpf_map_lookup_elem(&reporter, &zero);
+		if (ns && ns->ino) {
+			struct bpf_pidns_info info = {};
+			e->ppid = 0; // the parent is only known by the kernel's number
+			e->pid = bpf_get_ns_current_pid_tgid(ns->dev, ns->ino, &info, sizeof(info)) ? 0 : info.tgid;
+		}
 		e->id = id;
 		bpf_get_current_comm(e->comm, sizeof(e->comm));
 		bpf_probe_read_kernel_str(e->path, sizeof(e->path), BPF_CORE_READ(bprm, filename));

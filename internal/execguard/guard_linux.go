@@ -32,6 +32,7 @@ type objects struct {
 	Refusals  *ebpf.Map     `ebpf:"refusals"`
 	Learner   *ebpf.Map     `ebpf:"learner"`
 	Learned   *ebpf.Map     `ebpf:"learned"`
+	Reporter  *ebpf.Map     `ebpf:"reporter"`
 	Lost      *ebpf.Map     `ebpf:"lost"`
 }
 
@@ -46,6 +47,11 @@ type learnerID struct {
 	NsIno uint64
 	TID   uint32
 	Pad   uint32
+}
+
+type pidNS struct {
+	Dev uint64
+	Ino uint64
 }
 
 type progKey struct {
@@ -118,6 +124,11 @@ func Open() (*Guard, error) {
 	if err := spec.LoadAndAssign(&g.objs, nil); err != nil {
 		return nil, fmt.Errorf("exec guard: load: %w", err)
 	}
+	// Refusals name processes as this daemon sees them.
+	var ns unix.Stat_t
+	if unix.Stat("/proc/self/ns/pid", &ns) == nil {
+		_ = g.objs.Reporter.Put(uint32(0), pidNS{Dev: ns.Dev, Ino: ns.Ino})
+	}
 	if g.exec, err = link.AttachLSM(link.LSMOptions{Program: g.objs.ExecCheck}); err != nil {
 		g.closeObjs()
 		return nil, fmt.Errorf("exec guard: attach: %w", err)
@@ -133,7 +144,7 @@ func Open() (*Guard, error) {
 
 func (g *Guard) closeObjs() {
 	for _, c := range []interface{ Close() error }{g.objs.ExecCheck, g.objs.LearnOpen, g.objs.Agents, g.objs.Allowed,
-		g.objs.Refusals, g.objs.Learner, g.objs.Learned, g.objs.Lost} {
+		g.objs.Refusals, g.objs.Learner, g.objs.Learned, g.objs.Reporter, g.objs.Lost} {
 		if c != nil {
 			_ = c.Close()
 		}
