@@ -13,7 +13,7 @@ import (
 // Hit is an action a policy would deny (or send to a person), with how often
 // the agent did it.
 type Hit struct {
-	Kind   string `json:"kind"` // network | file | command
+	Kind   string `json:"kind"` // network | file | command | program
 	What   string `json:"what"`
 	Action string `json:"action"` // deny | ask
 	Rule   string `json:"rule"`
@@ -82,6 +82,17 @@ func Simulate(p *Policy, recs []events.Record, match func(events.Agent) bool, ho
 				}
 				add("command", cmd, d)
 			}
+			// A programs list, armed or not: what it would refuse.
+			if len(ep.Programs.Allow) > 0 || ep.ProgramsMode() != ProgramsObserve {
+				if filepath.IsAbs(r.Exe) {
+					if d := ep.DecideProgramFile(r.Exe); d.Action != Allow {
+						if m := ep.ProgramsMode(); m != ProgramsEnforce {
+							d.Rule += "; programs." + m + ": not refused yet"
+						}
+						add("program", r.Exe, d)
+					}
+				}
+			}
 		}
 	}
 	for id := range agents {
@@ -91,7 +102,7 @@ func Simulate(p *Policy, recs []events.Record, match func(events.Agent) bool, ho
 	for _, h := range hits {
 		imp.Hits = append(imp.Hits, *h)
 	}
-	order := map[string]int{"network": 0, "file": 1, "command": 2}
+	order := map[string]int{"network": 0, "file": 1, "command": 2, "program": 3}
 	sort.Slice(imp.Hits, func(i, j int) bool {
 		a, b := imp.Hits[i], imp.Hits[j]
 		if a.Kind != b.Kind {

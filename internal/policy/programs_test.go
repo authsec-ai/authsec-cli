@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/authsec-ai/authsec-cli/internal/access"
+	"github.com/authsec-ai/authsec-cli/internal/events"
 )
 
 func TestPathGlobMatch(t *testing.T) {
@@ -153,5 +154,42 @@ func TestGeneratePrograms(t *testing.T) {
 	back, issues := Parse(Render(g))
 	if back == nil || hasErr(issues) || back.Programs.Mode != ProgramsObserve || len(back.Programs.Allow) != 3 {
 		t.Fatalf("render round trip: %v %v\n%s", issues, back, Render(g))
+	}
+}
+
+// policy check replays what agents ran against a programs list, armed or
+// not, so a list can be previewed before it is rehearsed.
+func TestSimulatePrograms(t *testing.T) {
+	dir := t.TempDir()
+	git := filepath.Join(dir, "git")
+	curl := filepath.Join(dir, "curl")
+	_ = os.WriteFile(git, []byte("x"), 0o755)
+	_ = os.WriteFile(curl, []byte("x"), 0o755)
+	p, issues := Parse([]byte(programsPolicy("enforce", "observe", git)))
+	if p == nil || hasErr(issues) {
+		t.Fatal(issues)
+	}
+	codex := &events.Agent{ID: "codex"}
+	recs := []events.Record{
+		{Type: events.Process, Agent: codex, Exe: git, Args: []string{"git", "status"}},
+		{Type: events.Process, Agent: codex, Exe: curl, Args: []string{"curl", "x"}},
+		{Type: events.Process, Agent: codex, Exe: curl, Args: []string{"curl", "y"}},
+	}
+	imp := Simulate(p, recs, func(a events.Agent) bool { return a.ID == "codex" }, "/home/dev")
+	var got []Hit
+	for _, h := range imp.Hits {
+		if h.Kind == "program" {
+			got = append(got, h)
+		}
+	}
+	if len(got) != 1 || got[0].What != curl || got[0].Count != 2 {
+		t.Errorf("program hits = %+v", got)
+	}
+	// No list at all: nothing to say about programs.
+	p.Programs.Allow = nil
+	for _, h := range Simulate(p, recs, func(events.Agent) bool { return true }, "").Hits {
+		if h.Kind == "program" {
+			t.Errorf("a policy without a programs list reported %+v", h)
+		}
 	}
 }
