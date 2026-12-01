@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/authsec-ai/authsec-cli/internal/control"
 	"io"
 	"net/http"
 	"net/url"
@@ -255,35 +254,5 @@ func (c *Client) Report(ctx context.Context, actuation, id string, ok bool, msg 
 		body["error"] = msg
 	}
 	_, _, err := c.call(ctx, http.MethodPost, "/authsec/provisioning/instructions/"+url.PathEscape(id)+"/result", nil, actuation, body, nil, nil)
-	return err
-}
-
-// CredentialGrants lists the grants of an agent on this machine (its
-// actuation credential only). available is false when the deployment does
-// not issue AuthSec tokens.
-func (c *Client) CredentialGrants(ctx context.Context, actuation, agent string) (grants []control.CredentialGrant, available bool, err error) {
-	var out struct {
-		Grants          []control.CredentialGrant `json:"grants"`
-		TokensAvailable bool                      `json:"tokens_available"`
-	}
-	_, _, err = c.call(ctx, http.MethodGet, "/authsec/discovery/agentkit/machine/credential-grants", url.Values{"agent_id": {agent}}, actuation, nil, &out, nil)
-	return out.Grants, out.TokensAvailable, err
-}
-
-// MintCredential asks for a token under a grant.
-func (c *Client) MintCredential(ctx context.Context, actuation string, r control.CredentialRequest) (*control.Credential, error) {
-	var out control.Credential
-	_, _, err := c.call(ctx, http.MethodPost, "/authsec/discovery/agentkit/machine/credentials", nil, actuation,
-		map[string]any{"grant_id": r.GrantID, "agent_id": r.Agent, "ttl_seconds": r.TTLSeconds, "sandbox": r.Sandbox}, &out, nil)
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// RevokeCredential revokes a token this machine was issued.
-func (c *Client) RevokeCredential(ctx context.Context, actuation, jti string) error {
-	_, _, err := c.call(ctx, http.MethodPost, "/authsec/discovery/agentkit/machine/credentials/revoke", nil, actuation,
-		map[string]any{"jti": jti}, nil, nil)
 	return err
 }

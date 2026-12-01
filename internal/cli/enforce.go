@@ -25,6 +25,10 @@ import (
 // the Claude Code hook read it by default when it exists.
 const SystemPolicyDir = "/etc/authsec/policies"
 
+// controlSocket is the daemon every command here talks to; tests point it
+// at a daemon of their own.
+var controlSocket = control.SocketPath
+
 // enforcementDir is the policy folder enforcement reads by default.
 func enforcementDir() string {
 	if st, err := os.Stat(SystemPolicyDir); err == nil && st.IsDir() {
