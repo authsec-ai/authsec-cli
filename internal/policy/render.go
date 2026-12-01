@@ -59,6 +59,19 @@ func Render(g *Generated) []byte {
 	writeList(&b, "ask", p.Commands.Ask, "commands.ask", g.Notes)
 	writeList(&b, "deny", p.Commands.Deny, "commands.deny", g.Notes)
 
+	b.WriteString("\n# Programs the agent may run: an exec allowlist the kernel checks. '*' matches\n")
+	b.WriteString("# within one folder, '**' at any depth. Arm it in steps: observe (log only),\n")
+	b.WriteString("# rehearse (log what would be refused), enforce (refuse what is not listed).\n")
+	if n := g.Notes["programs"]; n != "" {
+		fmt.Fprintf(&b, "# Seen: %s\n", commentSafe(n))
+	}
+	mode := p.Programs.Mode
+	if mode == "" {
+		mode = ProgramsObserve
+	}
+	fmt.Fprintf(&b, "programs:\n  mode: %s   # observe | rehearse | enforce\n", mode)
+	writeList(&b, "allow", p.Programs.Allow, "programs.allow", g.Notes)
+
 	b.WriteString("\n# MCP servers the agent may load, by name.\n")
 	fmt.Fprintf(&b, "mcp_servers:\n  default: %s\n", p.MCPServers.Default)
 	writeList(&b, "allow", p.MCPServers.Allow, "mcp_servers.allow", g.Notes)

@@ -364,17 +364,18 @@ func newPolicyEditCmd() *cobra.Command {
 
 func newPolicyTestCmd() *cobra.Command {
 	var (
-		dir, host, file, command, mcp, home, project string
-		port                                         int
-		write                                        bool
+		dir, host, file, command, mcp, home, project, program string
+		port                                                  int
+		write                                                 bool
 	)
 	cmd := &cobra.Command{
 		Use:   "test AGENT",
-		Short: "Ask a policy one question: may the agent connect, open, run or load this?",
+		Short: "Ask a policy one question: may the agent connect, open, run, start or load this?",
 		Example: `  authsec-cli policy test claude-code --host api.anthropic.com --port 443
   authsec-cli policy test claude-code --file ~/.aws/credentials
   authsec-cli policy test claude-code --command "git push --force origin main"
-  authsec-cli policy test codex --mcp github`,
+  authsec-cli policy test codex --mcp github
+  authsec-cli policy test codex --program /usr/bin/curl`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			files, err := policy.LoadDir(dir)
@@ -417,11 +418,19 @@ func newPolicyTestCmd() *cobra.Command {
 				d, what = p.DecideCommand(command), "run "+command
 			case mcp != "":
 				d, what = p.DecideMCP(mcp), "load MCP server "+mcp
+			case program != "":
+				abs, _ := filepath.Abs(expandTilde(program, home))
+				d, what = p.DecideProgramFile(abs), "start "+abs
 			default:
-				return usageErr("give one of --host, --file, --command, --mcp")
+				return usageErr("give one of --host, --file, --command, --mcp, --program")
 			}
 			effect := ""
-			if d.Action != policy.Allow && p.Mode == policy.Monitor {
+			switch {
+			case program != "" && d.Action != policy.Allow && p.ProgramsMode() == policy.ProgramsObserve:
+				effect = " (programs in observe mode: not checked)"
+			case program != "" && d.Action != policy.Allow && p.ProgramsMode() == policy.ProgramsRehearse:
+				effect = " (programs in rehearse mode: logged, not refused)"
+			case d.Action != policy.Allow && p.Mode == policy.Monitor:
 				effect = " (monitor mode: logged, not blocked)"
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s %s: %s by %s%s\n", p.Agent.ID, what, strings.ToUpper(d.Action), d.Rule, effect)
@@ -436,6 +445,7 @@ func newPolicyTestCmd() *cobra.Command {
 	f.BoolVar(&write, "write", false, "with --file: open for writing")
 	f.StringVar(&command, "command", "", "shell command line")
 	f.StringVar(&mcp, "mcp", "", "MCP server name")
+	f.StringVar(&program, "program", "", "program the agent starts (its path)")
 	f.StringVar(&home, "home", "", "home directory for {home} (default: yours)")
 	f.StringVar(&project, "project", "", "project directory for {project} (default: none, so {project} paths match nothing)")
 	return cmd

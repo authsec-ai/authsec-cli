@@ -232,6 +232,7 @@ func (p *Policy) validate(l *lines) []Issue {
 		}
 	}
 	checkDefault("mcp_servers.default", []any{"mcp_servers", "default"}, p.MCPServers.Default)
+	p.validatePrograms(add)
 
 	// Mistakes that would break the agent once enforced: its model API
 	// blocked, whether by default deny or by a deny rule. Some agents use one
@@ -309,6 +310,7 @@ func (p *Policy) Expand(home, project string) *Policy {
 		return out
 	}
 	cp.Filesystem = Filesystem{ReadWrite: exp(p.Filesystem.ReadWrite), ReadOnly: exp(p.Filesystem.ReadOnly), Deny: exp(p.Filesystem.Deny)}
+	cp.Programs = Programs{Mode: p.Programs.Mode, Allow: exp(p.Programs.Allow)}
 	return &cp
 }
 

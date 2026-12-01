@@ -6,6 +6,7 @@ package access
 import (
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -53,10 +54,14 @@ type Destination struct {
 // Command is one program an agent ran.
 type Command struct {
 	Program string    `json:"program"`
+	Paths   []string  `json:"paths,omitempty"`   // absolute paths it ran from (at most maxPaths)
 	Example []string  `json:"example,omitempty"` // scrubbed arguments of the last run
 	Count   int       `json:"count"`
 	Last    time.Time `json:"last"`
 }
+
+// maxPaths bounds the paths kept per program.
+const maxPaths = 16
 
 // Summarize groups records by agent id. match, if not nil, selects agents.
 func Summarize(recs []events.Record, match func(events.Agent) bool) []Summary {
@@ -134,6 +139,9 @@ func Summarize(recs []events.Record, match func(events.Agent) bool) []Summary {
 			}
 			c.Count++
 			c.Last, c.Example = r.Time, r.Args
+			if filepath.IsAbs(r.Exe) && len(c.Paths) < maxPaths && !slices.Contains(c.Paths, filepath.Clean(r.Exe)) {
+				c.Paths = append(c.Paths, filepath.Clean(r.Exe))
+			}
 		}
 	}
 	out := make([]Summary, 0, len(by))
