@@ -50,6 +50,7 @@ type Policy struct {
 	Network    Network    `yaml:"network"`
 	Filesystem Filesystem `yaml:"filesystem"`
 	Commands   Commands   `yaml:"commands"`
+	Programs   Programs   `yaml:"programs,omitempty"`
 	MCPServers MCPServers `yaml:"mcp_servers"`
 
 	// confined is set by Expand when the policy had path lists, even if

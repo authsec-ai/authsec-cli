@@ -18,6 +18,7 @@ import (
 	"github.com/authsec-ai/authsec-cli/internal/detect"
 	"github.com/authsec-ai/authsec-cli/internal/enforce"
 	"github.com/authsec-ai/authsec-cli/internal/events"
+	"github.com/authsec-ai/authsec-cli/internal/execguard"
 	"github.com/authsec-ai/authsec-cli/internal/link"
 	"github.com/authsec-ai/authsec-cli/internal/policy"
 	"github.com/authsec-ai/authsec-cli/internal/proc"
@@ -39,6 +40,9 @@ type Options struct {
 	CgroupRoot  string        // default /sys/fs/cgroup
 	ResolvConf  string        // default /etc/resolv.conf
 	EnforceHook func(*enforce.Engine)
+	// MinRehearsal is how long a programs list must rehearse cleanly before
+	// enforce arms it.
+	MinRehearsal time.Duration
 	// Detect turns on threat detections; QuarantineThreats quarantines an
 	// agent on a high-severity detection (needs enforcement).
 	Detect            bool
@@ -160,6 +164,8 @@ func Run(ctx context.Context, opt Options) error {
 		}}
 	havePolicies := opt.PolicyDir != "" || opt.ConsolePolicyDir != ""
 	enforcing := "off (no policy folder)"
+	programs := "not checked (enforcement is off)"
+	var guard *execguard.Guard
 	if havePolicies {
 		enforcing = "decisions logged, nothing blocked"
 		switch {
@@ -180,11 +186,26 @@ func Run(ctx context.Context, opt Options) error {
 			} else {
 				engCfg.Cgroups, engCfg.Firewall = cg, enforce.NFT{}
 				enforcing = "on (policies in mode: enforce are blocked)"
+				// Programs lists: the exec guard (BPF LSM).
+				if g, err := execguard.Open(); err != nil {
+					programs = "not checked (" + err.Error() + ")"
+				} else {
+					guard = g
+					engCfg.ExecGuard = g
+					engCfg.CgroupID = func(name string) (uint64, error) { return execguard.CgroupID(cg.Path(name)) }
+					programs = "checked at exec (BPF LSM)"
+				}
 			}
 		}
 	}
+	engCfg.MinRehearsal, engCfg.Home = opt.MinRehearsal, homeOf
 	eng := enforce.NewEngine(engCfg)
 	defer eng.Shutdown()
+	var guardRefusals <-chan execguard.Refusal
+	if guard != nil {
+		defer guard.Close()
+		guardRefusals = guard.Refusals()
+	}
 	var policyStamp string
 	stamp := func() string { return dirStamp(opt.PolicyDir) + "|" + dirStamp(opt.ConsolePolicyDir) }
 	loadPolicies := func(reason string) {
@@ -257,7 +278,7 @@ func Run(ctx context.Context, opt Options) error {
 		deps.Untrack = s.Untrack
 	}
 	m = NewMonitor(deps, write, llm)
-	write(events.Record{Type: events.Sensor, Note: "started (" + mode + "); enforcement " + enforcing})
+	write(events.Record{Type: events.Sensor, Note: "started (" + mode + "); enforcement " + enforcing + "; programs " + programs})
 	fmt.Fprintf(opt.Status, "authsec-cli daemon: %s mode, writing %s\nenforcement: %s\n", mode, opt.LogPath, enforcing)
 
 	// Control socket.
@@ -392,6 +413,13 @@ func Run(ctx context.Context, opt Options) error {
 			}
 		case r := <-resolvedCh:
 			eng.DNS(r.host, r.ips, 10*time.Minute)
+		case r, ok := <-guardRefusals:
+			if !ok {
+				guardRefusals = nil
+				write(events.Record{Type: events.Sensor, Note: "exec guard stopped: programs are no longer checked"})
+				continue
+			}
+			eng.ProgramRefused(r)
 		case c := <-calls:
 			resp := handleCall(c, eng, m, sandboxes, write, func() { reloadAll("reload") })
 			if c.req.Op == control.OpSandbox && resp.OK {

@@ -55,6 +55,8 @@ type Engine struct {
 	failUntil  time.Time // back off after a failed apply
 	failDelay  time.Duration
 	LastError  string
+
+	prog *progState
 }
 
 type instance struct {
@@ -68,6 +70,7 @@ type group struct {
 	start       uint64
 	name        string
 	active      bool // in nftables (enforced or quarantined)
+	exec        bool // programs checked (rehearsed or enforced)
 	quarantined bool
 }
 
@@ -88,6 +91,15 @@ type EngineConfig struct {
 	// DestroySockets closes the TCP and UDP sockets the processes hold
 	// (they were opened outside the group, so its rules never see them).
 	DestroySockets func(pids []int) (int, error)
+	// ExecGuard checks the programs agents in a group start (nil: policies'
+	// programs are not checked). CgroupID gives a group's cgroup id.
+	ExecGuard ExecGuard
+	CgroupID  func(name string) (uint64, error)
+	// MinRehearsal is how long a programs list must rehearse, unchanged and
+	// without a refusal, before enforce arms it.
+	MinRehearsal time.Duration
+	// Home is an agent user's home folder, for {home} in programs.
+	Home func(user string) string
 }
 
 // NewEngine creates an engine, loads the persisted quarantine list and, when
@@ -101,7 +113,7 @@ func NewEngine(c EngineConfig) *Engine {
 	}
 	e := &Engine{cfg: c, lastGood: map[string]*policy.Policy{}, known: map[int]instance{}, groups: map[int]*group{},
 		forced: map[int]instance{}, qAgents: map[string]bool{}, qPIDs: map[int]bool{}, dns: map[string]map[string]time.Time{},
-		tableEmpty: true}
+		tableEmpty: true, prog: newProgState()}
 	e.loadState()
 	if e.Active() {
 		for _, name := range c.Cgroups.List() {
@@ -343,11 +355,12 @@ func (e *Engine) evaluate(top int, beforeExec bool) error {
 	p := e.Policy(e.policyID(top))
 	_, forced := e.forced[top]
 	q := e.quarantinedInst(top)
-	want := q || forced || (p != nil && p.Mode == policy.Enforce)
+	wantNet := q || forced || (p != nil && p.Mode == policy.Enforce)
+	wantExec := e.programsOn() && wantsPrograms(p)
 	g := e.groups[top]
-	if !want {
-		if g != nil && g.active {
-			g.active = false
+	if !wantNet && !wantExec {
+		if g != nil && (g.active || g.exec) {
+			g.active, g.exec = false, false
 			e.dirty = true
 		}
 		return nil
@@ -374,7 +387,7 @@ func (e *Engine) evaluate(top int, beforeExec bool) error {
 		e.fail("move %s into %s: %v", inst.agent.ID, g.name, err)
 		return err
 	}
-	if !beforeExec && !g.active && e.cfg.DestroySockets != nil {
+	if wantNet && !beforeExec && !g.active && e.cfg.DestroySockets != nil {
 		// Sockets opened before the move keep their old cgroup, so the
 		// group's rules never see them: close them.
 		if n, err := e.cfg.DestroySockets(pids); err != nil {
@@ -390,7 +403,7 @@ func (e *Engine) evaluate(top int, beforeExec bool) error {
 		return err
 	}
 	g.quarantined = q
-	g.active = true
+	g.active, g.exec = wantNet, wantExec
 	e.dirty = true
 	return nil
 }
@@ -530,10 +543,14 @@ func (e *Engine) Tick() {
 	}
 	if e.Active() {
 		for top, g := range e.groups {
-			if g.active {
+			if g.active || g.exec {
 				_, _ = e.cfg.Cgroups.Move(g.name, e.members(top))
 			}
 		}
+	}
+	if e.programsOn() {
+		e.checkReplaced()
+		e.prog.dirty = true // arming depends on the time
 	}
 	for name, m := range e.dns {
 		for ip, exp := range m {
@@ -637,7 +654,14 @@ func hostNet(ip net.IP) *net.IPNet {
 // Flush applies the rules if anything changed. After a failure it backs off
 // (up to a minute) instead of retrying every call.
 func (e *Engine) Flush() error {
-	if !e.Active() || !e.dirty {
+	if !e.Active() {
+		return nil
+	}
+	if e.dirty {
+		e.prog.dirty = true
+	}
+	e.syncPrograms()
+	if !e.dirty {
 		return nil
 	}
 	now := e.cfg.Now()
@@ -702,11 +726,12 @@ func (e *Engine) fail(format string, a ...any) {
 
 // Status is what `authsec-cli enforce status` shows.
 type Status struct {
-	Active      bool          `json:"active"`
-	Policies    []string      `json:"policies"`
-	Enforced    []GroupStatus `json:"enforced"`
-	Quarantined []string      `json:"quarantined_agents"`
-	LastError   string        `json:"last_error,omitempty"`
+	Active      bool            `json:"active"`
+	Policies    []string        `json:"policies"`
+	Enforced    []GroupStatus   `json:"enforced"`
+	Quarantined []string        `json:"quarantined_agents"`
+	Programs    []ProgramStatus `json:"programs,omitempty"`
+	LastError   string          `json:"last_error,omitempty"`
 }
 
 // GroupStatus is one enforced instance.
@@ -717,6 +742,9 @@ type GroupStatus struct {
 	Quarantined bool         `json:"quarantined"`
 	Forced      bool         `json:"forced,omitempty"`
 	Allowed     int          `json:"allowed_addresses"`
+	// ProgramsOnly: only its programs are checked (its network is not
+	// enforced).
+	ProgramsOnly bool `json:"programs_only,omitempty"`
 }
 
 // Status reports the enforcement state.
@@ -730,14 +758,15 @@ func (e *Engine) Status() Status {
 		rules[r.Name] = r
 	}
 	for top, g := range e.groups {
-		if !g.active {
+		if !g.active && !g.exec {
 			continue
 		}
 		_, forced := e.forced[top]
 		r := rules[g.name]
 		s.Enforced = append(s.Enforced, GroupStatus{Agent: g.agent, Group: g.name, Policy: e.policyID(top),
-			Quarantined: g.quarantined, Forced: forced, Allowed: len(r.Allow)})
+			Quarantined: g.quarantined, Forced: forced, Allowed: len(r.Allow), ProgramsOnly: !g.active})
 	}
+	s.Programs = e.programStatus()
 	sort.Slice(s.Enforced, func(i, j int) bool { return s.Enforced[i].Group < s.Enforced[j].Group })
 	for id := range e.qAgents {
 		s.Quarantined = append(s.Quarantined, id)
@@ -747,7 +776,8 @@ func (e *Engine) Status() Status {
 }
 
 type state struct {
-	QuarantinedAgents []string `json:"quarantined_agents"`
+	QuarantinedAgents []string              `json:"quarantined_agents"`
+	Rehearsals        map[string]*rehearsal `json:"program_rehearsals,omitempty"`
 }
 
 func (e *Engine) loadState() {
@@ -763,6 +793,11 @@ func (e *Engine) loadState() {
 		for _, id := range s.QuarantinedAgents {
 			e.qAgents[id] = true
 		}
+		for id, r := range s.Rehearsals {
+			if r != nil {
+				e.prog.rehearsals[id] = r
+			}
+		}
 	}
 }
 
@@ -775,6 +810,9 @@ func (e *Engine) saveState() {
 		s.QuarantinedAgents = append(s.QuarantinedAgents, id)
 	}
 	sort.Strings(s.QuarantinedAgents)
+	if len(e.prog.rehearsals) > 0 {
+		s.Rehearsals = e.prog.rehearsals
+	}
 	b, _ := json.MarshalIndent(s, "", "  ")
 	_ = os.MkdirAll(filepath.Dir(e.cfg.StatePath), 0o700)
 	tmp := e.cfg.StatePath + ".tmp"

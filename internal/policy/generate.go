@@ -258,6 +258,46 @@ func Generate(in GenInput) *Generated {
 		g.Notes["commands"] = "programs it ran: " + strings.Join(ran, ", ")
 	}
 
+	// Programs: the binaries it was seen running, listed disarmed (observe).
+	p.Programs.Mode = ProgramsObserve
+	if a != nil {
+		runs := map[string]string{}
+		loader := false
+		for _, c := range a.Commands {
+			note := "ran " + times(c.Count)
+			if len(c.Paths) > 1 {
+				note = fmt.Sprintf("%s ran %s from %d paths", c.Program, times(c.Count), len(c.Paths))
+			}
+			for _, path := range c.Paths {
+				switch {
+				case !filepath.IsAbs(path) || !safeText(path) || strings.ContainsAny(path, "*?[]{}"):
+					skipped++
+					continue
+				case IsLoader(path):
+					loader = true
+					continue
+				}
+				path = filepath.Clean(path)
+				if in.Home != "" && under(path, in.Home) {
+					path = "{home}" + strings.TrimPrefix(path, filepath.Clean(in.Home))
+				}
+				runs[path] = note
+			}
+		}
+		paths := make([]string, 0, len(runs))
+		for path := range runs {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		for i, path := range paths {
+			g.Notes[fmt.Sprintf("programs.allow[%d]", i)] = runs[path]
+		}
+		p.Programs.Allow = paths
+		if loader {
+			g.Notes["programs"] = "the dynamic loader (ld.so) was left out: allowing it would allow every program"
+		}
+	}
+
 	// MCP servers: the ones it is configured with.
 	mcp := append([]string(nil), in.MCPConfigured...)
 	sort.Strings(mcp)

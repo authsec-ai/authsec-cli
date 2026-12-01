@@ -339,6 +339,9 @@ func ExportOpenShell(p *Policy, opt OpenShellOptions) (*OpenShellExport, error) 
 	if p.Mode == Monitor {
 		note("the policy is in monitor mode, but an OpenShell sandbox always enforces")
 	}
+	if p.ProgramsMode() != ProgramsObserve {
+		note("programs (%s) are not applied in an OpenShell sandbox: the kernel's exec check covers agents the daemon enforces on this machine", p.ProgramsMode())
+	}
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# OpenShell sandbox policy for %s, exported by authsec-cli", nameOr(p.Agent.Name, p.Agent.ID))
