@@ -235,3 +235,23 @@ func firstKey(m map[uint64]execSetting) uint64 {
 	}
 	return 0
 }
+
+// A file deleted and created again may get the same inode number (CI's
+// filesystem does): it is still a new version.
+func TestSameVersion(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "tool")
+	_ = os.WriteFile(p, []byte("x"), 0o755)
+	was, _ := os.Stat(p)
+	same, _ := os.Stat(p)
+	if !sameVersion(same, was) {
+		t.Error("the same file is a new version")
+	}
+	time.Sleep(10 * time.Millisecond)
+	_ = os.Remove(p)
+	_ = os.WriteFile(p, []byte("new"), 0o755)
+	now, _ := os.Stat(p)
+	if sameVersion(now, was) {
+		t.Error("a replaced file (inode number reused or not) is the same version")
+	}
+}

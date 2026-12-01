@@ -193,7 +193,7 @@ func (e *Engine) resolve(l *programList) {
 func (e *Engine) checkReplaced() {
 	for _, l := range e.prog.lists {
 		for f, was := range l.files {
-			if st, err := os.Stat(f); err != nil || !os.SameFile(st, was) {
+			if st, err := os.Stat(f); err != nil || !sameVersion(st, was) {
 				l.stale = true
 				break
 			}
@@ -372,4 +372,13 @@ func (e *Engine) programStatus() []ProgramStatus {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Policy < out[j].Policy })
 	return out
+}
+
+// sameVersion reports whether a listed file is still the one identified. A
+// file deleted and created again can get the same inode number, so its size
+// and times are compared too (the guard itself tells the two apart by the
+// inode generation: until resolved again, the new file is refused).
+func sameVersion(now, was os.FileInfo) bool {
+	return os.SameFile(now, was) && now.Size() == was.Size() && now.ModTime().Equal(was.ModTime()) &&
+		changeTime(now) == changeTime(was)
 }
