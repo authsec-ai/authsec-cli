@@ -212,3 +212,21 @@ func TestIsLLMHostName(t *testing.T) {
 		}
 	}
 }
+
+// A connection can belong to a process the snapshot does not have: it
+// exited between the two reads, or it lives in another PID namespace (a
+// daemon in a container sees every connection the kernel makes). It used
+// to crash the daemon (nil process in editorRoot).
+func TestLLMConnectionOfAProcessNotInTheSnapshot(t *testing.T) {
+	f := newFake()
+	f.p(1, 0, "init", "/sbin/init")
+	f.conn(4242, anthropicIP, 443) // no process 4242
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Recognise panicked: %v", r)
+		}
+	}()
+	if as := f.recognise(true); len(byID(as, "unknown")) != 0 {
+		t.Errorf("an agent made up for a process that is not there: %v", as)
+	}
+}

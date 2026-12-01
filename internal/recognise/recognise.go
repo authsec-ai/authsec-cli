@@ -94,7 +94,8 @@ func Recognise(s *proc.Snapshot, opt Options) []Agent {
 	// 2. Editors and unknown processes with LLM traffic.
 	editors := map[int][]int{} // editor root -> its processes with LLM traffic
 	for pid := range llmPIDs {
-		if r.ownerOf(pid) != 0 {
+		// A connection's process may be gone, or in another PID namespace.
+		if s.Procs[pid] == nil || r.ownerOf(pid) != 0 {
 			continue
 		}
 		if root := r.editorRoot(pid); root != 0 {
