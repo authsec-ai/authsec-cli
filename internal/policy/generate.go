@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -140,6 +141,19 @@ func Generate(in GenInput) *Generated {
 	for _, h := range ModelHosts[in.AgentID] {
 		addRule(Rule{Host: h, Port: 443}, "model API")
 	}
+	// Local addresses an agent reached on short-lived ports (test servers
+	// started on a random port) get one any-port rule: the ports seen will
+	// not be used again.
+	anyPort := map[string]bool{}
+	if a != nil {
+		for _, d := range a.Destinations {
+			if c := ephemeralLoopback(d.Host, d.IP, d.Port); c != "" {
+				anyPort[c] = true
+			}
+		}
+	}
+	type local struct{ conns, ports int }
+	locals := map[string]*local{}
 	if a != nil {
 		for _, d := range a.Destinations {
 			r := Rule{Host: strings.TrimSuffix(strings.ToLower(d.Host), "."), Port: d.Port}
@@ -157,8 +171,25 @@ func Generate(in GenInput) *Generated {
 				skipped++
 				continue
 			}
+			if r.Host == "" && anyPort[r.CIDR] {
+				l := locals[r.CIDR]
+				if l == nil {
+					l = &local{}
+					locals[r.CIDR] = l
+					addRule(Rule{CIDR: r.CIDR}, "")
+				}
+				l.conns += d.Count
+				l.ports++
+				continue
+			}
 			addRule(r, note)
 		}
+	}
+	for cidr, l := range locals {
+		i := seen["|"+cidr+"|0"]
+		g.Notes[fmt.Sprintf("network.allow[%d]", i)] = fmt.Sprintf(
+			"local, any port: %s on %d %s, most of them short-lived (test servers); name the ports instead to narrow it",
+			times(l.conns), l.ports, plural(l.ports, "port", "ports"))
 	}
 
 	// Files: the directories it wrote and read, collapsed to project roots
@@ -263,6 +294,7 @@ func Generate(in GenInput) *Generated {
 	if a != nil {
 		runs := map[string]string{}
 		loader := false
+		temp, tempExample := 0, ""
 		for _, c := range a.Commands {
 			note := "ran " + times(c.Count)
 			if len(c.Paths) > 1 {
@@ -275,6 +307,12 @@ func Generate(in GenInput) *Generated {
 					continue
 				case IsLoader(path):
 					loader = true
+					continue
+				case inTempDir(path):
+					if temp == 0 {
+						tempExample = path
+					}
+					temp++
 					continue
 				}
 				path = filepath.Clean(path)
@@ -293,8 +331,20 @@ func Generate(in GenInput) *Generated {
 			g.Notes[fmt.Sprintf("programs.allow[%d]", i)] = runs[path]
 		}
 		p.Programs.Allow = paths
+		var left []string
 		if loader {
-			g.Notes["programs"] = "the dynamic loader (ld.so) was left out: allowing it would allow every program"
+			left = append(left, "the dynamic loader (ld.so) was left out: allowing it would allow every program")
+		}
+		if temp > 0 {
+			hint := ""
+			if strings.HasPrefix(tempExample, "/tmp/go-build") {
+				hint = "; Go test binaries are among them: add \"/tmp/go-build*/**\" only if the agent may run anything written there"
+			}
+			left = append(left, fmt.Sprintf("%d %s run from temporary directories (e.g. %s) %s left out: allowing %s would allow whatever is written there%s",
+				temp, plural(temp, "program", "programs"), tempExample, plural(temp, "was", "were"), plural(temp, "it", "them"), hint))
+		}
+		if len(left) > 0 {
+			g.Notes["programs"] = strings.Join(left, "; ")
 		}
 	}
 
@@ -410,7 +460,7 @@ func homeOfPath(path, home string) string {
 
 // anchor returns what to name for one path, and whether it is a project root.
 func anchor(path, home string, isRepo func(string) bool) (string, bool) {
-	path = filepath.Clean(path)
+	path = saveTarget(filepath.Clean(path))
 	h := homeOfPath(path, home)
 	if path == "/" || (h != "" && (path == h || under(h, path))) || path == "/home" || path == "/Users" {
 		return "", false // never / or a home directory (or a parent of it) as a whole
@@ -494,6 +544,49 @@ func tildeVar(p, home string) string {
 		return "{home}" + strings.TrimPrefix(p, home)
 	}
 	return p
+}
+
+// ephemeralLoopback returns the address rule of a destination on loopback
+// reached on a port from the ephemeral range (32768 and up on Linux), or "".
+func ephemeralLoopback(host, ip string, port int) string {
+	if h := strings.TrimSuffix(strings.ToLower(host), "."); h != "" && validHost(h) {
+		return ""
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil || !parsed.IsLoopback() || port < 32768 {
+		return ""
+	}
+	return hostCIDR(ip)
+}
+
+// tempDirs hold files anyone may write, many of them short-lived.
+var tempDirs = []string{"/tmp", "/var/tmp", "/dev/shm"}
+
+func inTempDir(path string) bool {
+	for _, d := range tempDirs {
+		if under(path, d) && path != d {
+			return true
+		}
+	}
+	return false
+}
+
+// tempSave matches the names programs write a file under before renaming it
+// over the file (name.tmp, name.tmp.<pid>.<random>, name.temp.x), and
+// editor backups (name~).
+var tempSave = regexp.MustCompile(`^(.+?)\.(?:tmp|temp)(?:\.[A-Za-z0-9_-]+)*$|^(.+)~$`)
+
+// saveTarget returns the file a temporary save file is written for, or path.
+func saveTarget(path string) string {
+	m := tempSave.FindStringSubmatch(filepath.Base(path))
+	if m == nil {
+		return path
+	}
+	name := m[1] + m[2]
+	if name == "" || name == "." || name == ".." {
+		return path
+	}
+	return filepath.Join(filepath.Dir(path), name)
 }
 
 func hostCIDR(ip string) string {
