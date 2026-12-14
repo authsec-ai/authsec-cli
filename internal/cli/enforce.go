@@ -95,7 +95,7 @@ func enforceStatus(w io.Writer) error {
 	if !e.Active {
 		active = "off (decisions are logged; blocking needs the daemon to run as root on Linux)"
 	}
-	fmt.Fprintf(w, "enforcement:  %s\npolicies:     %s\n", active, strings.Join(e.Policies, ", "))
+	fmt.Fprintf(w, "enforcement:  %s\npolicies:     %s\n", active, policyList(e))
 	if len(e.Quarantined) > 0 {
 		fmt.Fprintf(w, "quarantined:  %s\n", strings.Join(e.Quarantined, ", "))
 	}
@@ -107,6 +107,7 @@ func enforceStatus(w io.Writer) error {
 	for _, g := range e.Enforced {
 		enforced[g.Agent.PID] = g
 	}
+	byConsole := false
 	for _, a := range st.Agents {
 		state := "monitor"
 		if g, ok := enforced[a.PID]; ok {
@@ -116,14 +117,15 @@ func enforceStatus(w io.Writer) error {
 			case g.ProgramsOnly:
 				state = "monitor, programs checked"
 			default:
-				state = "ENFORCED"
-				if g.Forced {
-					state += " (run --enforce)"
-				}
-				state += fmt.Sprintf(", %d allowed addresses", g.Allowed)
+				state = enforcedState(g)
+				byConsole = byConsole || (!g.Forced && fromConsole(g.PolicyFile))
 			}
 		}
 		fmt.Fprintf(w, "  %-24s pid %-8d %s\n", a.Name, a.PID, state)
+	}
+	if byConsole {
+		fmt.Fprintln(w, "\nconsole policies are changed in the AuthSec console; 'sudo authsec-cli disconnect' removes them")
+		fmt.Fprintln(w, "('release' lifts only a quarantine, not a policy)")
 	}
 	if len(e.Programs) > 0 {
 		fmt.Fprintf(w, "\nprograms (checked at exec):\n")
@@ -163,21 +165,98 @@ func newQuarantineCmd(release bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if release {
+				return reportRelease(cmd.OutOrStdout(), args[0], resp.Data)
+			}
 			var r struct {
 				Instances int `json:"instances"`
 			}
 			_ = json.Unmarshal(resp.Data, &r)
-			verb := "quarantined"
-			if release {
-				verb = "released"
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s %s (%d running instance(s))\n", verb, args[0], r.Instances)
-			if !release && req.Agent != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "quarantined %s (%d running instance(s))\n", args[0], r.Instances)
+			if req.Agent != "" {
 				fmt.Fprintln(cmd.OutOrStdout(), "new instances are quarantined as they start, until 'authsec-cli release "+args[0]+"'")
 			}
 			return nil
 		},
 	}
+}
+
+// releaseAnswer is the daemon's answer to a release (daemon.ReleaseOutcome).
+type releaseAnswer struct {
+	Instances      int                   `json:"instances"`
+	NotQuarantined bool                  `json:"not_quarantined"`
+	DidYouMean     string                `json:"did_you_mean"`
+	EnforcedBy     []enforce.GroupStatus `json:"enforced_by"`
+}
+
+// reportRelease prints what a release did. Nothing lifted is an error: the
+// id or pid was not quarantined (a wrong-case id, or an agent enforced by
+// its policy, which release does not lift).
+func reportRelease(w io.Writer, target string, data []byte) error {
+	var r releaseAnswer
+	_ = json.Unmarshal(data, &r)
+	var b strings.Builder
+	if !r.NotQuarantined {
+		fmt.Fprintf(w, "released %s (%d running instance(s))\n", target, r.Instances)
+	} else {
+		fmt.Fprintf(&b, "nothing released: %s is not quarantined", target)
+		if r.DidYouMean != "" {
+			fmt.Fprintf(&b, "\nagent ids are case-sensitive: did you mean %s? (sudo authsec-cli release %s)", r.DidYouMean, r.DidYouMean)
+		}
+	}
+	for _, g := range r.EnforcedBy {
+		line := fmt.Sprintf("%s stays enforced by its policy %s", g.Agent.ID, g.Policy)
+		switch {
+		case g.Forced:
+			line += " (run --enforce: stop that run)"
+		case fromConsole(g.PolicyFile):
+			line += " from the AuthSec console: change it there, or 'sudo authsec-cli disconnect' removes console policies"
+		case g.PolicyFile != "":
+			line += " (" + g.PolicyFile + ": set mode: monitor, then sudo authsec-cli enforce reload)"
+		}
+		if r.NotQuarantined {
+			b.WriteString("\n" + line)
+		} else {
+			fmt.Fprintln(w, line)
+		}
+	}
+	if len(r.EnforcedBy) > 0 && !r.NotQuarantined {
+		fmt.Fprintln(w, "release lifts only a quarantine, not a policy")
+	}
+	if r.NotQuarantined {
+		if len(r.EnforcedBy) > 0 {
+			b.WriteString("\nrelease lifts only a quarantine, not a policy")
+		}
+		return &ExitError{Code: ExitUsage, Err: errors.New(b.String())}
+	}
+	return nil
+}
+
+// enforcedState is an enforced instance's line in enforce status.
+func enforcedState(g enforce.GroupStatus) string {
+	state := "ENFORCED by " + g.Policy
+	switch {
+	case g.Forced:
+		state += " (run --enforce)"
+	case fromConsole(g.PolicyFile):
+		state += " (console policy)"
+	}
+	if g.DefaultAllow {
+		return state + fmt.Sprintf(", network open except %d denied address(es)", g.Denied)
+	}
+	return state + fmt.Sprintf(", %d allowed addresses", g.Allowed)
+}
+
+// policyList names the loaded policies, marking the console's.
+func policyList(e enforce.Status) string {
+	names := make([]string, 0, len(e.Policies))
+	for _, id := range e.Policies {
+		if fromConsole(e.PolicyFiles[id]) {
+			id += " (console)"
+		}
+		names = append(names, id)
+	}
+	return strings.Join(names, ", ")
 }
 
 // --- Claude Code ---

@@ -485,6 +485,9 @@ func linkCommand(c link.Command, eng *enforce.Engine, m *Monitor, released map[i
 		return link.Result{Instances: n, Err: err}
 	case "release":
 		n, err := eng.Release(c.Agent, 0)
+		if errors.Is(err, enforce.ErrNotQuarantined) {
+			err = nil // the console's release is idempotent
+		}
 		if err == nil {
 			// No automatic quarantine of these instances again.
 			for _, a := range m.Agents() {
@@ -573,13 +576,67 @@ func handleCall(c ctlCall, eng *enforce.Engine, m *Monitor, sandboxes *sandboxRe
 			return control.OK(map[string]int{"instances": n})
 		default:
 			n, err := eng.Release(req.Agent, req.PID)
+			out := releaseOutcome(eng, m, req)
+			if errors.Is(err, enforce.ErrNotQuarantined) {
+				// OK, so the run loop still exempts these instances from
+				// automatic quarantine (as before); the CLI reports that
+				// nothing was lifted.
+				out.NotQuarantined = true
+				return control.OK(out)
+			}
 			if err != nil {
 				return control.Fail("%v", err)
 			}
-			return control.OK(map[string]int{"instances": n})
+			out.Instances = n
+			return control.OK(out)
 		}
 	}
 	return control.Fail("unknown op %q", req.Op)
+}
+
+// ReleaseOutcome is a release's answer (control.OpRelease).
+type ReleaseOutcome struct {
+	Instances int `json:"instances"`
+	// NotQuarantined: no quarantine held what the release named, so
+	// nothing was lifted.
+	NotQuarantined bool `json:"not_quarantined,omitempty"`
+	// DidYouMean: the agent id of a running agent whose id or name matches
+	// the one given except for case (ids are case-sensitive).
+	DidYouMean string `json:"did_you_mean,omitempty"`
+	// EnforcedBy: the policies its instances stay enforced by (release
+	// lifts only a quarantine).
+	EnforcedBy []enforce.GroupStatus `json:"enforced_by,omitempty"`
+}
+
+// releaseOutcome says what still holds what a release named.
+func releaseOutcome(eng *enforce.Engine, m *Monitor, req control.Request) ReleaseOutcome {
+	var out ReleaseOutcome
+	seen := map[string]bool{}
+	for _, g := range eng.Status().Enforced {
+		if g.Quarantined || g.ProgramsOnly || seen[g.Policy] {
+			continue
+		}
+		if (req.Agent != "" && g.Agent.ID == req.Agent) || (req.PID != 0 && g.Agent.PID == req.PID) {
+			seen[g.Policy] = true
+			out.EnforcedBy = append(out.EnforcedBy, g)
+		}
+	}
+	if req.Agent != "" {
+		exact, fold := false, ""
+		for _, a := range m.Agents() {
+			if a.ID == req.Agent {
+				exact = true
+				break
+			}
+			if fold == "" && (strings.EqualFold(a.ID, req.Agent) || strings.EqualFold(a.Name, req.Agent)) {
+				fold = a.ID
+			}
+		}
+		if !exact {
+			out.DidYouMean = fold
+		}
+	}
+	return out
 }
 
 // clean clips text and removes control characters.

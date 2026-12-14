@@ -41,6 +41,8 @@ type Engine struct {
 
 	set      policy.Set
 	lastGood map[string]*policy.Policy // agent id ("*" too) -> last usable policy
+	// lastGoodPath is the file each lastGood policy came from.
+	lastGoodPath map[string]string
 
 	known   map[int]instance // running agent instances by top pid
 	groups  map[int]*group   // groups of running instances by top pid
@@ -111,7 +113,7 @@ func NewEngine(c EngineConfig) *Engine {
 	if c.Log == nil {
 		c.Log = func(events.Record) {}
 	}
-	e := &Engine{cfg: c, lastGood: map[string]*policy.Policy{}, known: map[int]instance{}, groups: map[int]*group{},
+	e := &Engine{cfg: c, lastGood: map[string]*policy.Policy{}, lastGoodPath: map[string]string{}, known: map[int]instance{}, groups: map[int]*group{},
 		forced: map[int]instance{}, qAgents: map[string]bool{}, qPIDs: map[int]bool{}, dns: map[string]map[string]time.Time{},
 		tableEmpty: true, prog: newProgState()}
 	e.loadState()
@@ -133,6 +135,7 @@ func (e *Engine) SetPolicies(s policy.Set) {
 	for _, id := range s.SortedIDs() {
 		if p, err := s.For(id); err == nil && p != nil {
 			e.lastGood[id] = p
+			e.lastGoodPath[id] = s.PathFor(id)
 		}
 	}
 	e.set = s
@@ -153,6 +156,18 @@ func (e *Engine) Policy(agentID string) *policy.Policy {
 		return lg
 	}
 	return e.lastGood[policy.AnyAgent]
+}
+
+// policyFile is the file of the policy Policy returns for an agent ("" when
+// none), so status can say where an enforced policy came from.
+func (e *Engine) policyFile(agentID string) string {
+	if p, err := e.set.For(agentID); err == nil && p != nil {
+		return e.set.PathFor(agentID)
+	}
+	if e.lastGood[agentID] != nil {
+		return e.lastGoodPath[agentID]
+	}
+	return e.lastGoodPath[policy.AnyAgent]
 }
 
 // policyID is the policy an instance is enforced by: the one a re-run asked
@@ -288,10 +303,41 @@ func (e *Engine) Quarantine(agentID string, pid int) (int, error) {
 	return n, nil
 }
 
+// ErrNotQuarantined: a release named an id or pid that no quarantine holds,
+// so nothing was lifted (a policy in enforce mode is not a quarantine).
+var ErrNotQuarantined = errors.New("not quarantined")
+
+// Quarantined reports whether a release of (agentID, pid) has anything to
+// lift: the id's quarantine, the pid's, the id quarantine of the pid's agent,
+// or a stopped instance's group still frozen.
+func (e *Engine) Quarantined(agentID string, pid int) bool {
+	if agentID != "" && e.qAgents[agentID] {
+		return true
+	}
+	if pid != 0 {
+		if e.qPIDs[pid] {
+			return true
+		}
+		if inst, ok := e.known[pid]; ok && e.qAgents[inst.agent.ID] {
+			return true
+		}
+	}
+	for _, g := range e.retired {
+		if g.quarantined && ((agentID != "" && g.agent.ID == agentID) || (pid != 0 && g.top == pid)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Release lifts a quarantine (by id or pid). An instance still quarantined
 // another way (its id, when released by pid) stays frozen and is not
-// counted.
+// counted. A release with nothing to lift changes nothing and returns
+// ErrNotQuarantined.
 func (e *Engine) Release(agentID string, pid int) (int, error) {
+	if !e.Quarantined(agentID, pid) {
+		return 0, ErrNotQuarantined
+	}
 	if agentID != "" {
 		delete(e.qAgents, agentID)
 		e.saveState()
@@ -299,13 +345,20 @@ func (e *Engine) Release(agentID string, pid int) (int, error) {
 	if pid != 0 {
 		delete(e.qPIDs, pid)
 	}
-	n, still := 0, 0
+	n := 0
+	var still []string
 	for top, inst := range e.known {
 		if inst.agent.ID != agentID && top != pid {
 			continue
 		}
 		if e.quarantinedInst(top) {
-			still++
+			// Held by what this release did not name: the id (released
+			// by pid) or the pid (released by id).
+			if e.qAgents[inst.agent.ID] {
+				still = append(still, "release the id "+inst.agent.ID)
+			} else {
+				still = append(still, "release the pid "+strconv.Itoa(top))
+			}
 			continue
 		}
 		if g := e.groups[top]; g != nil && e.Active() {
@@ -331,8 +384,9 @@ func (e *Engine) Release(agentID string, pid int) (int, error) {
 	if e.Active() {
 		err = e.Flush()
 	}
-	if still > 0 && err == nil {
-		err = fmt.Errorf("%d instance(s) stay quarantined by agent id: release the id (%s)", still, e.known[pid].agent.ID)
+	if len(still) > 0 && err == nil {
+		sort.Strings(still)
+		err = fmt.Errorf("%d instance(s) stay quarantined: %s", len(still), strings.Join(still, "; "))
 	}
 	return n, err
 }
@@ -726,12 +780,14 @@ func (e *Engine) fail(format string, a ...any) {
 
 // Status is what `authsec-cli enforce status` shows.
 type Status struct {
-	Active      bool            `json:"active"`
-	Policies    []string        `json:"policies"`
-	Enforced    []GroupStatus   `json:"enforced"`
-	Quarantined []string        `json:"quarantined_agents"`
-	Programs    []ProgramStatus `json:"programs,omitempty"`
-	LastError   string          `json:"last_error,omitempty"`
+	Active   bool     `json:"active"`
+	Policies []string `json:"policies"`
+	// PolicyFiles: agent id -> the file its policy was loaded from.
+	PolicyFiles map[string]string `json:"policy_files,omitempty"`
+	Enforced    []GroupStatus     `json:"enforced"`
+	Quarantined []string          `json:"quarantined_agents"`
+	Programs    []ProgramStatus   `json:"programs,omitempty"`
+	LastError   string            `json:"last_error,omitempty"`
 }
 
 // GroupStatus is one enforced instance.
@@ -742,6 +798,12 @@ type GroupStatus struct {
 	Quarantined bool         `json:"quarantined"`
 	Forced      bool         `json:"forced,omitempty"`
 	Allowed     int          `json:"allowed_addresses"`
+	// PolicyFile is the file of the policy (Policy) it is enforced by.
+	PolicyFile string `json:"policy_file,omitempty"`
+	// DefaultAllow: network.default allow, so everything but Denied goes
+	// out (Allowed is then not a limit).
+	DefaultAllow bool `json:"default_allow,omitempty"`
+	Denied       int  `json:"denied_addresses,omitempty"`
 	// ProgramsOnly: only its programs are checked (its network is not
 	// enforced).
 	ProgramsOnly bool `json:"programs_only,omitempty"`
@@ -753,6 +815,14 @@ func (e *Engine) Status() Status {
 	if s.Policies == nil {
 		s.Policies = []string{}
 	}
+	for _, id := range s.Policies {
+		if f := e.set.PathFor(id); f != "" {
+			if s.PolicyFiles == nil {
+				s.PolicyFiles = map[string]string{}
+			}
+			s.PolicyFiles[id] = f
+		}
+	}
 	rules := map[string]NetRules{}
 	for _, r := range e.Rules() {
 		rules[r.Name] = r
@@ -763,8 +833,10 @@ func (e *Engine) Status() Status {
 		}
 		_, forced := e.forced[top]
 		r := rules[g.name]
-		s.Enforced = append(s.Enforced, GroupStatus{Agent: g.agent, Group: g.name, Policy: e.policyID(top),
-			Quarantined: g.quarantined, Forced: forced, Allowed: len(r.Allow), ProgramsOnly: !g.active})
+		id := e.policyID(top)
+		s.Enforced = append(s.Enforced, GroupStatus{Agent: g.agent, Group: g.name, Policy: id,
+			Quarantined: g.quarantined, Forced: forced, Allowed: len(r.Allow), ProgramsOnly: !g.active,
+			PolicyFile: e.policyFile(id), DefaultAllow: r.DefaultAllow, Denied: len(r.Deny)})
 	}
 	s.Programs = e.programStatus()
 	sort.Slice(s.Enforced, func(i, j int) bool { return s.Enforced[i].Group < s.Enforced[j].Group })
