@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -258,7 +257,10 @@ func (m *Monitor) Handle(ev sensor.Event) {
 			m.network(root, ev.PID, ev.DstIP, ev.DstPort)
 			return
 		}
-		if d := m.dst(ev.DstIP, ev.DstPort); d.LLM {
+		// A shared front end's address was last looked up as an LLM host,
+		// but this process may be calling any other API there: it is not
+		// examined for that alone.
+		if d := m.dst(ev.DstIP, ev.DstPort); d.LLM && !recognise.SharedAddresses(d.Host) {
 			m.unknown(ev.PID, ev.DstIP, ev.DstPort, d.Host)
 		}
 	case sensor.Open:
@@ -278,7 +280,7 @@ func (m *Monitor) HandleDNS(a sensor.DNSAnswer) {
 	now := m.deps.Now()
 	for _, ip := range a.IPs {
 		m.dns[ip.String()] = dnsEntry{name: a.Name, expires: now.Add(ttl + time.Hour)}
-		if llm {
+		if llm && !recognise.SharedAddresses(a.Name) {
 			m.llm[ip.String()] = a.Name
 			m.llmExp[ip.String()] = now.Add(ttl + llmKeep)
 		}
@@ -611,7 +613,6 @@ func isAncestor(s *proc.Snapshot, anc, pid int) bool {
 var (
 	noisePrefixes = []string{"/proc/", "/sys/", "/dev/", "/usr/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/snap/", "/run/", "/etc/ld.so", "/etc/localtime", "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/hosts", "/etc/ssl/", "/etc/ca-certificates"}
 	noiseParts    = []string{"/node_modules/", "/.git/objects/", "/__pycache__/", "/site-packages/", "/.cache/"}
-	sensitiveRE   = regexp.MustCompile(`(?i)(/\.ssh/|/\.aws/|/\.kube/|/\.azure/|/\.config/gcloud/|/\.docker/config\.json$|/\.netrc$|/\.git-credentials$|/\.npmrc$|/\.pypirc$|(^|/)\.env(\.[^/]*)?$|/etc/shadow$|/etc/sudoers|\.pem$|\.p12$|\.pfx$|\.key$|/id_(rsa|ecdsa|ed25519)|/\.gnupg/|/\.password-store/|/\.vault-token$|/\.terraform\.d/credentials|/\.config/gh/hosts\.yml$|/\.claude/\.credentials\.json$|/\.codex/auth\.json$)`)
 )
 
 // Noise reports whether a file open is runtime plumbing (libraries, /proc,
@@ -631,4 +632,4 @@ func Noise(path string) bool {
 }
 
 // Sensitive reports whether a path holds credentials or keys.
-func Sensitive(path string) bool { return sensitiveRE.MatchString(path) }
+func Sensitive(path string) bool { return events.SensitivePath(path) }
