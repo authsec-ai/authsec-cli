@@ -60,6 +60,11 @@ const (
 	fileWindow = time.Hour
 	netWindow  = 10 * time.Minute
 	recheck    = 10 * time.Minute // an untracked process with LLM traffic is re-examined after this
+	// llmKeep is how long an address learnt from a DNS answer for an LLM
+	// host is kept after the answer's TTL ran out. Agents keep their API
+	// connections open for hours, so it is far longer than a name is
+	// trusted for, but it ends: addresses of CDNs rotate without end.
+	llmKeep = 24 * time.Hour
 )
 
 type dnsEntry struct {
@@ -72,7 +77,9 @@ type dnsEntry struct {
 type Monitor struct {
 	deps    Deps
 	out     func(events.Record)
-	llm     map[string]string // ip -> LLM host
+	llm     map[string]string    // ip -> LLM host
+	llmSeed map[string]string    // the addresses resolved at start, never forgotten
+	llmExp  map[string]time.Time // ip -> when an address learnt from DNS is forgotten
 	dns     map[string]dnsEntry
 	agents  map[int]*events.Agent // agent top pid -> agent
 	kernel  map[int]bool          // agent top pids tracked in the kernel
@@ -97,7 +104,11 @@ func NewMonitor(deps Deps, out func(events.Record), llm map[string]string) *Moni
 	if llm == nil {
 		llm = map[string]string{}
 	}
-	m := &Monitor{deps: deps, out: out, llm: llm, dns: map[string]dnsEntry{},
+	seed := make(map[string]string, len(llm))
+	for k, v := range llm {
+		seed[k] = v
+	}
+	m := &Monitor{deps: deps, out: out, llm: llm, llmSeed: seed, llmExp: map[string]time.Time{}, dns: map[string]dnsEntry{},
 		agents: map[int]*events.Agent{}, kernel: map[int]bool{}, member: map[int]int{},
 		checked: map[int]time.Time{}, seen: map[string]time.Time{}}
 	if deps.Detect {
@@ -190,6 +201,36 @@ func (m *Monitor) Reconcile(snap *proc.Snapshot, polling bool) {
 			delete(m.member, pid)
 		}
 	}
+	m.forgetAddresses(now)
+}
+
+// LearnLLM records that an LLM host resolved to ip. Like an address from a
+// DNS answer it is forgotten llmKeep after it was last learnt.
+func (m *Monitor) LearnLLM(ip, host string) {
+	m.llm[ip] = host
+	m.llmExp[ip] = m.deps.Now().Add(llmKeep)
+}
+
+// forgetAddresses drops DNS answers that ran out (dst already ignores them)
+// and LLM addresses learnt from DNS that were not seen again for llmKeep.
+// Without it both tables grow with every address ever looked up.
+func (m *Monitor) forgetAddresses(now time.Time) {
+	for ip, e := range m.dns {
+		if !now.Before(e.expires) {
+			delete(m.dns, ip)
+		}
+	}
+	for ip, exp := range m.llmExp {
+		if now.Before(exp) {
+			continue
+		}
+		delete(m.llmExp, ip)
+		if host, ok := m.llmSeed[ip]; ok {
+			m.llm[ip] = host
+		} else {
+			delete(m.llm, ip)
+		}
+	}
 }
 
 // Handle processes one kernel event.
@@ -234,10 +275,12 @@ func (m *Monitor) HandleDNS(a sensor.DNSAnswer) {
 		ttl = time.Minute
 	}
 	llm := recognise.IsLLMHostName(a.Name)
+	now := m.deps.Now()
 	for _, ip := range a.IPs {
-		m.dns[ip.String()] = dnsEntry{name: a.Name, expires: m.deps.Now().Add(ttl + time.Hour)}
+		m.dns[ip.String()] = dnsEntry{name: a.Name, expires: now.Add(ttl + time.Hour)}
 		if llm {
 			m.llm[ip.String()] = a.Name
+			m.llmExp[ip.String()] = now.Add(ttl + llmKeep)
 		}
 	}
 	if m.deps.Enforcer != nil {
