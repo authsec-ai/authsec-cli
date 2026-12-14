@@ -89,6 +89,26 @@ func agentMatcher(sel string) func(events.Agent) bool {
 	}
 }
 
+// pidsShown is how many pids the table lists; --json has them all.
+const pidsShown = 8
+
+// pidsText names an agent's instances: every pid when there are few, else
+// how many there were and the ones still running. An agent that starts a
+// process per task has thousands.
+func pidsText(s access.Summary) string {
+	if len(s.PIDs) <= pidsShown {
+		return fmt.Sprintf("pids %v", s.PIDs)
+	}
+	txt := fmt.Sprintf("%d instances", len(s.PIDs))
+	switch r := s.RunningPIDs; {
+	case len(r) > pidsShown:
+		txt += fmt.Sprintf(", running pids %v … %d more", r[:pidsShown], len(r)-pidsShown)
+	case len(r) > 0:
+		txt += fmt.Sprintf(", running pids %v", r)
+	}
+	return txt + " (--json for all)"
+}
+
 func accessTable(w io.Writer, s access.Summary, home string, limit int) {
 	state := "stopped"
 	if s.Running {
@@ -98,8 +118,8 @@ func accessTable(w io.Writer, s access.Summary, home string, limit int) {
 	if s.Threat {
 		threat = "  !! THREAT"
 	}
-	fmt.Fprintf(w, "%s  (%s)%s  seen %s – %s  pids %v\n", s.Name, state, threat,
-		s.FirstSeen.Local().Format("Jan 2 15:04"), s.LastSeen.Local().Format("Jan 2 15:04"), s.PIDs)
+	fmt.Fprintf(w, "%s  (%s)%s  seen %s – %s  %s\n", s.Name, state, threat,
+		s.FirstSeen.Local().Format("Jan 2 15:04"), s.LastSeen.Local().Format("Jan 2 15:04"), pidsText(s))
 	if len(s.Services) > 0 {
 		fmt.Fprintf(w, "  services:  %s\n", strings.Join(s.Services, ", "))
 	}

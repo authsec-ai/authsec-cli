@@ -1,6 +1,7 @@
 package access
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -52,6 +53,38 @@ func TestSummarize(t *testing.T) {
 	}
 	if got := Summarize(recs, func(a events.Agent) bool { return a.ID == "codex" }); len(got) != 1 {
 		t.Errorf("filter: %+v", got)
+	}
+}
+
+// A kubectl cache file an older daemon marked as a credential is not
+// reported as one; a kubeconfig still is.
+func TestSummarizeChecksCredentialMarksAgain(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	a := &events.Agent{ID: "claude-code", Name: "Claude Code", PID: 10}
+	sums := Summarize([]events.Record{
+		{Time: t0, Type: events.File, Agent: a, Path: "/h/.kube/cache/discovery/10.0.0.1_6443/v1/serverresources.json", Access: "write", Sensitive: true},
+		{Time: t0, Type: events.File, Agent: a, Path: "/h/.kube/config", Access: "read", Sensitive: true},
+	}, nil)
+	for _, f := range sums[0].Files {
+		if want := f.Path == "/h/.kube/config"; f.Sensitive != want {
+			t.Errorf("%s: sensitive %v, want %v", f.Path, f.Sensitive, want)
+		}
+	}
+}
+
+// RunningPIDs are the instances not seen stopping.
+func TestSummarizeRunningPIDs(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	var recs []events.Record
+	for pid := 1; pid <= 5; pid++ {
+		recs = append(recs, events.Record{Time: t0, Type: events.AgentStarted, Agent: &events.Agent{ID: "codex", Name: "Codex", PID: pid}})
+	}
+	for _, pid := range []int{1, 2, 4} {
+		recs = append(recs, events.Record{Time: t0.Add(1), Type: events.AgentStopped, Agent: &events.Agent{ID: "codex", Name: "Codex", PID: pid}})
+	}
+	s := Summarize(recs, nil)[0]
+	if len(s.PIDs) != 5 || fmt.Sprint(s.RunningPIDs) != "[3 5]" {
+		t.Errorf("pids %v running %v", s.PIDs, s.RunningPIDs)
 	}
 }
 

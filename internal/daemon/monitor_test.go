@@ -164,15 +164,18 @@ func TestReconcilePolling(t *testing.T) {
 
 func TestNoiseAndSensitive(t *testing.T) {
 	for path, want := range map[string][2]bool{ // noise, sensitive
-		"/proc/self/status":                 {true, false},
-		"/home/u/app/node_modules/x.js":     {true, false},
-		"/home/u/.ssh/id_ed25519":           {false, true},
-		"/home/u/proj/.env.production":      {false, true},
-		"/home/u/.kube/config":              {false, true},
-		"/home/u/.config/gh/hosts.yml":      {false, true},
-		"/home/u/proj/main.go":              {false, false},
-		"/home/u/proj/environment.go":       {false, false},
-		"/home/u/.claude/.credentials.json": {false, true},
+		"/proc/self/status":             {true, false},
+		"/home/u/app/node_modules/x.js": {true, false},
+		"/home/u/.ssh/id_ed25519":       {false, true},
+		"/home/u/proj/.env.production":  {false, true},
+		"/home/u/.kube/config":          {false, true},
+		"/home/u/.kube/k3s.yaml":        {false, true},
+		"/home/u/.kube/cache/discovery/159.69.60.117_6443/apps/v1/serverresources.json.2364345805": {false, false},
+		"/home/u/.kube/http-cache/0f3b2a.json":                                                     {false, false},
+		"/home/u/.config/gh/hosts.yml":                                                             {false, true},
+		"/home/u/proj/main.go":                                                                     {false, false},
+		"/home/u/proj/environment.go":                                                              {false, false},
+		"/home/u/.claude/.credentials.json":                                                        {false, true},
 	} {
 		if Noise(path) != want[0] || Sensitive(path) != want[1] {
 			t.Errorf("%s: noise %v sensitive %v, want %v", path, Noise(path), Sensitive(path), want)

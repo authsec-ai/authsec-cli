@@ -455,6 +455,9 @@ func sortAgents(as []Agent) {
 }
 
 // ResolveLLMHosts looks up every LLM host and maps each address to its host.
+// Hosts whose addresses are shared with unrelated services
+// (SharedAddresses) are left out: a connection to one of those addresses
+// does not show that a process uses a model.
 // Lookups run in parallel with a deadline; a host that fails is skipped.
 func ResolveLLMHosts(ctx context.Context, lookup func(ctx context.Context, host string) ([]string, error)) map[string]string {
 	if lookup == nil {
@@ -466,6 +469,9 @@ func ResolveLLMHosts(ctx context.Context, lookup func(ctx context.Context, host 
 	var wg sync.WaitGroup
 	out := map[string]string{}
 	for _, h := range LLMHosts {
+		if SharedAddresses(h) {
+			continue
+		}
 		wg.Add(1)
 		go func(h string) {
 			defer wg.Done()

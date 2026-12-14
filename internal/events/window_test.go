@@ -154,3 +154,18 @@ func TestLineTime(t *testing.T) {
 		}
 	}
 }
+
+func TestSensitivePath(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/home/u/.kube/config":   true,
+		"/home/u/.kube/k3s.yaml": true,
+		"/home/u/.kube/cache/discovery/159.69.60.117_6443/apps/v1/serverresources.json": false,
+		"/home/u/.kube/http-cache/.diskv-temp/12345":                                    false,
+		"/home/u/.ssh/id_ed25519":                                                       true,
+		"/home/u/proj/cache/main.go":                                                    false,
+	} {
+		if SensitivePath(path) != want {
+			t.Errorf("%s: want %v", path, want)
+		}
+	}
+}

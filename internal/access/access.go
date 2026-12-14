@@ -19,6 +19,7 @@ type Summary struct {
 	ID           string        `json:"id"`
 	Name         string        `json:"name"`
 	PIDs         []int         `json:"pids"`
+	RunningPIDs  []int         `json:"running_pids,omitempty"` // instances not seen stopping
 	Users        []string      `json:"users,omitempty"`
 	FirstSeen    time.Time     `json:"first_seen"`
 	LastSeen     time.Time     `json:"last_seen"`
@@ -102,7 +103,9 @@ func Summarize(recs []events.Record, match func(events.Agent) bool) []Summary {
 		case events.File:
 			f := files[s.ID][r.Path]
 			if f == nil {
-				f = &File{Path: r.Path, Access: r.Access, Sensitive: r.Sensitive}
+				// Checked again: older daemons marked paths that are not
+				// credentials (kubectl's caches).
+				f = &File{Path: r.Path, Access: r.Access, Sensitive: r.Sensitive && events.SensitivePath(r.Path)}
 				files[s.ID][r.Path] = f
 			}
 			if r.Access == "write" {
@@ -147,6 +150,10 @@ func Summarize(recs []events.Record, match func(events.Agent) bool) []Summary {
 	out := make([]Summary, 0, len(by))
 	for id, s := range by {
 		s.Running = len(running[id]) > 0
+		for pid := range running[id] {
+			s.RunningPIDs = append(s.RunningPIDs, pid)
+		}
+		sort.Ints(s.RunningPIDs)
 		for _, f := range files[id] {
 			s.Files = append(s.Files, *f)
 		}

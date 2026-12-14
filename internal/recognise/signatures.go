@@ -91,6 +91,26 @@ var LLMHosts = []string{
 // LLMHostSuffixes are matched on names the sensor sees in DNS answers.
 var LLMHostSuffixes = []string{".openai.azure.com", ".services.ai.azure.com", "-aiplatform.googleapis.com", ".githubcopilot.com"}
 
+// sharedFrontEnds are domains whose hosts are all served from the same
+// addresses: Google answers for every API under googleapis.com (Gemini,
+// Tasks, Drive, Calendar) from one pool of front ends. An address of an LLM
+// host there says nothing about which API a connection is for, so it is
+// never taken as evidence that a process talks to a model; only the name a
+// connection was looked up as can say so.
+var sharedFrontEnds = []string{".googleapis.com"}
+
+// SharedAddresses reports whether a host's addresses are shared with other,
+// unrelated services (see sharedFrontEnds).
+func SharedAddresses(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	for _, s := range sharedFrontEnds {
+		if strings.HasSuffix(host, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // localModelPorts are model servers on loopback.
 var localModelPorts = map[int]string{11434: "ollama", 1234: "lm-studio"}
 
