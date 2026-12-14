@@ -17,7 +17,7 @@ authsec-cli policy edit claude-code   # opens vi, checks the file on save
 sudo authsec-cli policy check         # validate, and replay recent activity
 sudo authsec-cli daemon --policies ./policies   # enforce mode: enforce policies
 sudo authsec-cli quarantine codex     # freeze an agent and cut its network
-sudo authsec-cli release codex
+sudo authsec-cli release codex       # lift a quarantine (by agent id, not a policy)
 sudo authsec-cli enforce claude install         # Claude Code hook (managed settings)
 authsec-cli run --enforce -- claude   # re-run an agent confined by its policy
 authsec-cli detect                    # ARTEX and agents running attack tools, now
@@ -101,7 +101,10 @@ the console (kept in `/var/lib/authsec/console-policies`; they win over a
 local policy for the same agent; one that fails `policy check` is not
 applied). When enforcement is turned on for the machine in the console, the
 daemon hands over its own credential and carries out quarantine and release
-from the console. `--no-connect` runs without it; `disconnect` forgets it.
+from the console. `--no-connect` runs without it; `disconnect` forgets it
+and removes the console's policies. `enforce status` marks a console policy
+(`codex (console)`, `ENFORCED by codex (console policy)`); `release` lifts
+only a quarantine, never a policy, and says so when there was nothing to lift.
 
 **Agents recognised:** Claude Code, Claude Desktop, Codex, Gemini CLI, GitHub
 Copilot, Cursor, Windsurf, VS Code AI features, Aider, OpenCode, Goose,

@@ -253,6 +253,7 @@ func LoadDir(dir string) ([]*File, error) {
 // whose own policy file is broken.
 type Set struct {
 	ok     map[string]*Policy
+	paths  map[string]string // agent id -> file of its usable policy
 	broken map[string]string // agent id -> file
 	// unnamed is a file that did not parse, so its agent is unknown: it
 	// may be any agent's policy (or the default), so no agent without a
@@ -267,7 +268,7 @@ var ErrBrokenPolicy = errors.New("the agent's policy file has errors")
 // NewSet keeps the files without errors and remembers the broken ones (by
 // agent id, or by file name when the file did not parse).
 func NewSet(files []*File) Set {
-	s := Set{ok: map[string]*Policy{}, broken: map[string]string{}}
+	s := Set{ok: map[string]*Policy{}, paths: map[string]string{}, broken: map[string]string{}}
 	for _, f := range files {
 		id := ""
 		if f.Policy != nil {
@@ -281,6 +282,7 @@ func NewSet(files []*File) Set {
 		if f.OK() {
 			if _, dup := s.ok[id]; !dup {
 				s.ok[id] = f.Policy
+				s.paths[id] = f.Path
 			}
 		} else if _, good := s.ok[id]; !good {
 			s.broken[id] = f.Path
@@ -310,6 +312,18 @@ func (s Set) For(agentID string) (*Policy, error) {
 		return nil, fmt.Errorf("%w: %s does not parse, so it may be this agent's policy", ErrBrokenPolicy, s.unnamed)
 	}
 	return s.ok[AnyAgent], nil
+}
+
+// PathFor is the file of the policy For returns for an agent: its own, else
+// the default's; "" when For returns none.
+func (s Set) PathFor(agentID string) string {
+	if _, ok := s.ok[agentID]; ok {
+		return s.paths[agentID]
+	}
+	if p, err := s.For(agentID); err == nil && p != nil {
+		return s.paths[AnyAgent]
+	}
+	return ""
 }
 
 // Has reports whether an agent has a policy of its own (usable or not).

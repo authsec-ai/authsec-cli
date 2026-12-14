@@ -16,10 +16,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// consolePolicyDirName is the folder, next to the daemon's log, where it
+// keeps the policies saved in the console.
+const consolePolicyDirName = "console-policies"
+
 // consolePolicyDir is where the daemon keeps the policies saved in the
 // console, next to its log.
 func consolePolicyDir(logPath string) string {
-	return filepath.Join(filepath.Dir(logPath), "console-policies")
+	return filepath.Join(filepath.Dir(logPath), consolePolicyDirName)
+}
+
+// fromConsole reports whether a policy file is one the console saved.
+func fromConsole(path string) bool {
+	return path != "" && filepath.Base(filepath.Dir(path)) == consolePolicyDirName
 }
 
 func readToken(stdin io.Reader, fromStdin bool, file string) (string, error) {
