@@ -5,6 +5,7 @@ package events
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -155,13 +156,26 @@ func (w *Writer) Close() error {
 
 // Read returns the records of the log and its rotated files at or after
 // since, oldest first. Lines that do not parse are skipped.
+//
+// The daemon reads the last hour every few minutes while it is connected to
+// the console, and every byte it reads is charged to its memory limit as page
+// cache. So a rotated file last written before since is not opened, and each
+// file is read from about where since begins (records are appended in time
+// order), not from its start.
 func Read(path string, since time.Time) ([]Record, error) {
 	files := []string{}
 	for i := 9; i >= 1; i-- {
 		p := fmt.Sprintf("%s.%d", path, i)
-		if _, err := os.Stat(p); err == nil {
-			files = append(files, p)
+		st, err := os.Stat(p)
+		if err != nil {
+			continue
 		}
+		// Every record is timed before it is written, so a file not
+		// written to since before since holds nothing at or after it.
+		if !since.IsZero() && st.ModTime().Before(since) {
+			continue
+		}
+		files = append(files, p)
 	}
 	files = append(files, path)
 	var out []Record
@@ -178,7 +192,16 @@ func Read(path string, since time.Time) ([]Record, error) {
 			return nil, err
 		}
 		found = true
-		recs := scan(f, since)
+		var r io.Reader = f
+		if !since.IsZero() {
+			if off := windowStart(f, since.Add(-readSlack)); off > 0 {
+				if _, err := f.Seek(off, io.SeekStart); err != nil {
+					f.Close()
+					return nil, err
+				}
+			}
+		}
+		recs := scan(r, since)
 		f.Close()
 		out = append(out, recs...)
 	}
@@ -189,13 +212,109 @@ func Read(path string, since time.Time) ([]Record, error) {
 	return out, nil
 }
 
+// readSlack is how far out of time order records may be written: writers
+// time a record before queueing it, so lines can be a little out of order.
+// The search for where a window begins aims this much earlier, and the
+// lines it reads too many are dropped by their time.
+const readSlack = 5 * time.Minute
+
+// seekChunk is the span below which the search stops and the rest is read.
+const seekChunk = 64 << 10
+
+// windowStart returns the offset of a line start in f at or before the
+// first line timed at or after cutoff, found by bisecting on line times.
+// Every line before the offset is timed before cutoff, assuming lines are in
+// time order. It returns 0 when in doubt.
+func windowStart(f *os.File, cutoff time.Time) int64 {
+	st, err := f.Stat()
+	if err != nil {
+		return 0
+	}
+	lo, hi := int64(0), st.Size() // lo is always a line start
+	for hi-lo > seekChunk {
+		mid := lo + (hi-lo)/2
+		start, end, t, ok := lineAfter(f, mid)
+		switch {
+		case !ok || start >= hi:
+			hi = mid
+		case t.Before(cutoff):
+			lo = end
+		default:
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// lineAfter reads the first whole line starting after off: its start, the
+// offset after it and its time. ok is false at the end of the file or when
+// the line has no readable time.
+func lineAfter(f *os.File, off int64) (start, end int64, t time.Time, ok bool) {
+	br := bufio.NewReaderSize(io.NewSectionReader(f, off, 1<<62), 32<<10)
+	n, err := skipLine(br)
+	if err != nil {
+		return 0, 0, time.Time{}, false
+	}
+	start = off + n
+	line, err := br.ReadSlice('\n')
+	if err != nil {
+		// A partial last line, or a line too long to buffer: no answer.
+		return 0, 0, time.Time{}, false
+	}
+	t, ok = lineTime(line)
+	return start, start + int64(len(line)), t, ok
+}
+
+// skipLine reads past the next newline and returns how many bytes it read.
+func skipLine(br *bufio.Reader) (int64, error) {
+	var n int64
+	for {
+		b, err := br.ReadSlice('\n')
+		n += int64(len(b))
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return n, err
+	}
+}
+
+// tsPrefix starts every line the Writer writes: Record's first field.
+var tsPrefix = []byte(`{"ts":"`)
+
+// lineTime reads a line's time without decoding the rest of it.
+func lineTime(line []byte) (time.Time, bool) {
+	if bytes.HasPrefix(line, tsPrefix) {
+		rest := line[len(tsPrefix):]
+		if i := bytes.IndexByte(rest, '"'); i > 0 {
+			if t, err := time.Parse(time.RFC3339Nano, string(rest[:i])); err == nil {
+				return t, true
+			}
+		}
+	}
+	var r struct {
+		Time time.Time `json:"ts"`
+	}
+	if json.Unmarshal(line, &r) != nil || r.Time.IsZero() {
+		return time.Time{}, false
+	}
+	return r.Time, true
+}
+
 func scan(r io.Reader, since time.Time) []Record {
 	var out []Record
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for sc.Scan() {
+		line := sc.Bytes()
+		// Lines before since are dropped by their time alone, so they are
+		// not decoded.
+		if !since.IsZero() && bytes.HasPrefix(line, tsPrefix) {
+			if t, ok := lineTime(line); ok && t.Before(since) {
+				continue
+			}
+		}
 		var rec Record
-		if json.Unmarshal(sc.Bytes(), &rec) != nil {
+		if json.Unmarshal(line, &rec) != nil {
 			continue
 		}
 		if !since.IsZero() && rec.Time.Before(since) {

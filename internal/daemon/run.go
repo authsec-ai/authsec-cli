@@ -467,7 +467,7 @@ func Run(ctx context.Context, opt Options) error {
 		case <-slow.C:
 			listContainers()
 			for ip, h := range recognise.ResolveLLMHosts(ctx, nil) {
-				m.llm[ip] = h
+				m.LearnLLM(ip, h)
 			}
 			resolveHosts()
 		}
